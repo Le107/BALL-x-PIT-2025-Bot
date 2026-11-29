@@ -7,6 +7,7 @@ First, run `install.bat`.
 `train_bot.bat` - the same as `play_bot.bat`, but the bot will improve its skills.
 
 
+
 Из папки `BALLxPIT_game` скопируйте все в папку с игрой.
 
 Сначала запустите `install.bat`.
