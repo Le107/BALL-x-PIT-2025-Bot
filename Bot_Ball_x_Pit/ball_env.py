@@ -56,11 +56,14 @@ class BallXPitEnv(gym.Env):
         self.last_pickup_count = 0
         self.last_gem_dist = None
         self.in_menu = False
+        self.on_base = False
         self.steps_in_menu = 0
         self.max_steps_in_menu = 120
         self.survival_steps = 0
         self.aim_tick = 0
         self.last_aim_sector = -1
+        self.last_frozen_state = None
+        self.frozen_ticks = 0
 
         self.human_mode = False
         self.bot_acting = False
@@ -242,6 +245,22 @@ class BallXPitEnv(gym.Env):
 
         current_raw = self._read_raw_from_plugin()
         current_state_code = int(current_raw.item(0))
+        cur_hp_check = float(current_raw.item(1))
+        tgt_xp_check = float(current_raw.item(4))
+
+        # Если GameMgr.I == null (игрок на базе или в главном меню) — ставим бота на паузу
+        if current_state_code == 3:
+            if not self.on_base:
+                self.on_base = True
+                print("\n[ПАУЗА] Бот на паузе — вы находитесь на базе (или в меню).")
+            self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
+            self.frozen_ticks = 0
+            time.sleep(0.2)
+            obs = self._normalize_obs(current_raw)
+            return obs, 0.0, False, False, info
+        elif self.on_base:
+            self.on_base = False
+            print("\n[СТАРТ] Вы вернулись в бой — бот возобновил работу!")
 
         move_act = int(action.item(0)) if hasattr(action, "item") else int(action.__getitem__(0))
         aim_act = int(action.item(1)) if hasattr(action, "item") else int(action.__getitem__(1))
@@ -251,6 +270,7 @@ class BallXPitEnv(gym.Env):
             info["human_action"] = recorded_action
             self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
         else:
+
             actual_override = getattr(self, "override_action", None)
             if actual_override is not None:
                 move_act = int(actual_override.__getitem__(0))
@@ -277,14 +297,45 @@ class BallXPitEnv(gym.Env):
             )
 
             if current_state_code == 0:
-                self._aim_by_cell(aim_act)
+                # Проверяем, не стоит ли игра на паузе (окно чертежа / сундука)
+                check_vals = (
+                    round(float(current_raw.item(3)), 3),
+                    round(float(current_raw.item(5)), 3),
+                    round(float(current_raw.item(6)), 3),
+                    round(float(current_raw.item(10)), 3),
+                    round(float(current_raw.item(11)), 3),
+                )
+                if check_vals == self.last_frozen_state:
+                    self.frozen_ticks += 1
+                else:
+                    self.last_frozen_state = check_vals
+                    self.frozen_ticks = 0
+
+                # Если 12 тиков (~0.8 сек) на экране ничего не двигается — жмём "Отлично!"
+                if self.frozen_ticks >= 12:
+                    self.bot_acting = True
+                    try:
+                        px, py = self._to_screen(0.50, 0.77)
+                        pydirectinput.moveTo(px, py)
+                        time.sleep(0.02)
+                        pydirectinput.mouseDown()
+                        time.sleep(0.02)
+                        pydirectinput.mouseUp()
+                        time.sleep(0.05)
+                    finally:
+                        self.bot_acting = False
+                    self.frozen_ticks = 0
+                else:
+                    self._aim_by_cell(aim_act)
+
             elif current_state_code == 1 and self.steps_in_menu > 8:
+                self.frozen_ticks = 0
                 self.bot_acting = True
                 try:
                     ball_and_confirm_spots = (
                         (0.35, 0.30), (0.45, 0.30), (0.55, 0.30), (0.65, 0.30),
                         (0.35, 0.42), (0.45, 0.42), (0.55, 0.42), (0.65, 0.42),
-                        (0.50, 0.72), (0.50, 0.82),
+                        (0.50, 0.72), (0.50, 0.77), (0.50, 0.82),
                     )
                     for _ in range(2):
                         idx = int(np.random.randint(0, len(ball_and_confirm_spots)))
@@ -375,11 +426,11 @@ class BallXPitEnv(gym.Env):
                     self.last_gem_dist = None
 
                 nearest_enemy_dist = math.hypot(e1_dx, e1_dy)
-                if nearest_enemy_dist < 2.4:
+                if nearest_enemy_dist < 1.2:
                     reward -= 0.35
 
                 nearest_proj_dist = math.hypot(p1_dx, p1_dy)
-                if nearest_proj_dist < 2.0:
+                if nearest_proj_dist < 1.3:
                     reward -= 0.45
 
                 if cur_hp < self.last_hp:
@@ -405,8 +456,18 @@ class BallXPitEnv(gym.Env):
         self.steps_in_menu = 0
         self.survival_steps = 0
         self.in_menu = False
+        self.on_base = False
         self.last_gem_dist = None
         self.last_aim_sector = -1
+        self.last_frozen_state = None
+        self.frozen_ticks = 0
+
+        # Ждём 5 секунд перед нажатием "Повторить", чтобы пользователь успел нажать "На базу"
+        wait_start = time.time()
+        while time.time() - wait_start < 5.0:
+            self._update_human_mode_state()
+            self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
+            time.sleep(0.1)
 
         if not self.human_mode:
             self._send_to_plugin(active=True, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=99)

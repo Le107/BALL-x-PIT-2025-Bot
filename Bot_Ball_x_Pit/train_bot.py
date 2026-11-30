@@ -43,23 +43,23 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray):
         ex = float(latest.item(idx_x))
         ey = float(latest.item(idx_y))
         dist = math.hypot(ex, ey)
-        if 0.001 < dist < 0.70:
-            urgency = ((0.70 - dist) / 0.70) ** 1.3
+        if 0.001 < dist < 0.40:
+            urgency = ((0.40 - dist) / 0.40) ** 1.3
             push = urgency * weight
             vx -= (ex / dist) * push
             vy -= (ey / dist) * push
-
+            
     # 3. Высший приоритет: уклонение от стрел, лазеров, руки скелета, ледяных щитов и артиллерии грибов
     for idx_x, idx_y, weight in ((16, 17, 6.0), (18, 19, 4.0)):
         px_th = float(latest.item(idx_x))
         py_th = float(latest.item(idx_y))
         dist = math.hypot(px_th, py_th)
-        if 0.001 < dist < 0.55:
-            urgency = ((0.55 - dist) / 0.55) ** 1.2
+        if 0.001 < dist < 0.22:
+            urgency = ((0.22 - dist) / 0.22) ** 1.2
             push = urgency * weight
             vx -= (px_th / dist) * push
             vy -= (py_th / dist) * push
-
+            
     # 4. Защита от упирания в края арены (с учётом расширения до 11 колонок)
     if px_norm < -0.96 and vx < 0: vx = 0.0
     if px_norm > 0.96 and vx > 0: vx = 0.0
@@ -93,6 +93,11 @@ class CyclicGuidanceCallback(BaseCallback):
         self.last_phase_is_autopilot = None
 
     def _on_step(self) -> bool:
+        base_env = self.training_env.envs.__getitem__(0)
+        if getattr(base_env, "on_base", False):
+            base_env.override_action = None
+            return True
+
         cycle_pos = time.time() % (self.phase_duration * 2.0)
         is_autopilot_phase = cycle_pos < self.phase_duration
 
@@ -103,7 +108,6 @@ class CyclicGuidanceCallback(BaseCallback):
                 print(f"[ЦИКЛ 10с/10с] Фаза: {mode_name}")
 
         infos = self.locals.get("infos", ())
-        base_env = self.training_env.envs.__getitem__(0)
 
         if len(infos) > 0:
             info = infos.__getitem__(0)
