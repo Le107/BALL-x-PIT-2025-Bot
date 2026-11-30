@@ -238,7 +238,7 @@ namespace BallXPitBotPlugin
         {
             try
             {
-                int stateCode = 0;
+                int stateCode = 3; // По умолчанию 3 (База / Вне боя — полная пауза бота)
                 if (GameMgr.I != null)
                 {
                     var st = GameMgr.I.CurState;
@@ -418,9 +418,9 @@ namespace BallXPitBotPlugin
                 }
 
                 // Автоматически определяем текущую ширину арены (7, 9 или 11 колонок)
-                if (stateCode == 2)
+                if (stateCode == 2 || stateCode == 3)
                 {
-                    _arenaHalfWidth = 4.50f; // Сброс на 7 колонок при поражении
+                    _arenaHalfWidth = 4.50f; // Сброс на 7 колонок при поражении или выходе на базу
                 }
                 else if (stateCode == 0)
                 {
@@ -527,7 +527,7 @@ namespace BallXPitBotPlugin
                     }
                 }
 
-                // Пишем 25 чисел в память (25-е число — индекс лучшего сектора прицеливания 0..6)
+                // Пишем 25 чисел в память (25-е число — индекс лучшего сектора прицеливания 0..109)
                 var sb = new StringBuilder();
                 sb.Append(stateCode).Append(';')
                   .Append(hp.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
