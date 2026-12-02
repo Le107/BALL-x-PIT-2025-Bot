@@ -270,7 +270,6 @@ class BallXPitEnv(gym.Env):
             info["human_action"] = recorded_action
             self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
         else:
-
             actual_override = getattr(self, "override_action", None)
             if actual_override is not None:
                 move_act = int(actual_override.__getitem__(0))
@@ -297,7 +296,7 @@ class BallXPitEnv(gym.Env):
             )
 
             if current_state_code == 0:
-                # Проверяем, не стоит ли игра на паузе (окно чертежа / сундука)
+                # Проверяем, не стоит ли игра на паузе (окно Р/С/Р, чертежа или сундука)
                 check_vals = (
                     round(float(current_raw.item(3)), 3),
                     round(float(current_raw.item(5)), 3),
@@ -311,44 +310,22 @@ class BallXPitEnv(gym.Env):
                     self.last_frozen_state = check_vals
                     self.frozen_ticks = 0
 
-                # Если 12 тиков (~0.8 сек) на экране ничего не двигается — жмём "Отлично!"
-                if self.frozen_ticks >= 12:
-                    self.bot_acting = True
-                    try:
-                        px, py = self._to_screen(0.50, 0.77)
-                        pydirectinput.moveTo(px, py)
-                        time.sleep(0.02)
-                        pydirectinput.mouseDown()
-                        time.sleep(0.02)
-                        pydirectinput.mouseUp()
-                        time.sleep(0.05)
-                    finally:
-                        self.bot_acting = False
-                    self.frozen_ticks = 0
-                else:
+                # Сразу блокируем прицеливание при первом же кадре замирания и передаём управление плагину
+                if self.frozen_ticks >= 3:
+                    self._send_to_plugin(
+                        active=True,
+                        move_x=0.0,
+                        move_y=0.0,
+                        time_scale=TIME_SCALE,
+                        ui_btn=self.frozen_ticks % 4
+                    )
+                elif self.frozen_ticks == 0:
                     self._aim_by_cell(aim_act)
 
-            elif current_state_code == 1 and self.steps_in_menu > 8:
+            elif current_state_code == 1:
                 self.frozen_ticks = 0
-                self.bot_acting = True
-                try:
-                    ball_and_confirm_spots = (
-                        (0.35, 0.30), (0.45, 0.30), (0.55, 0.30), (0.65, 0.30),
-                        (0.35, 0.42), (0.45, 0.42), (0.55, 0.42), (0.65, 0.42),
-                        (0.50, 0.72), (0.50, 0.77), (0.50, 0.82),
-                    )
-                    for _ in range(2):
-                        idx = int(np.random.randint(0, len(ball_and_confirm_spots)))
-                        rx, ry = ball_and_confirm_spots.__getitem__(idx)
-                        px, py = self._to_screen(rx, ry)
-                        pydirectinput.moveTo(px, py)
-                        time.sleep(0.015)
-                        pydirectinput.mouseDown()
-                        time.sleep(0.015)
-                        pydirectinput.mouseUp()
-                    time.sleep(0.03)
-                finally:
-                    self.bot_acting = False
+                # Плагин уже получил ui_btn выше и сам нажимает карточки, Р/С/Р, шары и "Да" в памяти
+                time.sleep(0.03)
 
         time.sleep(0.07)
 
@@ -375,6 +352,20 @@ class BallXPitEnv(gym.Env):
         truncated = False
 
         if state_code == 2:
+            # Даём плагину 0.8 сек нажать "Продолжить задание" (BtnEndless), если это экран победы
+            if not self.human_mode:
+                self._send_to_plugin(active=True, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=99)
+                time.sleep(0.8)
+                recheck_raw = self._read_raw_from_plugin()
+                if int(recheck_raw.item(0)) != 2:
+                    reward += 15.0  # Бонус за победу над боссом и выход в бесконечный режим
+                    self.last_hp = float(recheck_raw.item(1))
+                    self.last_xp = float(recheck_raw.item(3))
+                    self.last_enemy_count = int(recheck_raw.item(16))
+                    self.last_pickup_count = int(recheck_raw.item(19))
+                    self.last_gem_dist = None
+                    return self._normalize_obs(recheck_raw), reward, False, False, info
+
             self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
             time_survival_bonus = min(self.survival_steps * 0.03, 30.0)
             reward = -10.0 + time_survival_bonus

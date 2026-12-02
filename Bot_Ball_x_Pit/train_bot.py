@@ -54,8 +54,8 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray):
         px_th = float(latest.item(idx_x))
         py_th = float(latest.item(idx_y))
         dist = math.hypot(px_th, py_th)
-        if 0.001 < dist < 0.22:
-            urgency = ((0.22 - dist) / 0.22) ** 1.2
+        if 0.001 < dist < 0.07:
+            urgency = ((0.07 - dist) / 0.07) ** 1.2
             push = urgency * weight
             vx -= (px_th / dist) * push
             vy -= (py_th / dist) * push
