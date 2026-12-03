@@ -1,6 +1,7 @@
 import time
 import math
 import mmap
+import struct
 import ctypes
 from ctypes import wintypes
 import numpy as np
@@ -16,6 +17,10 @@ pydirectinput.FAILSAFE = False
 TIME_SCALE = 1.0
 
 user32 = ctypes.windll.user32
+
+# Бинарный протокол Shared Memory: 30 float от C# (включая bestAimVx, bestAimVy), 6 float от Python
+STATE_STRUCT = struct.Struct('<30f')
+CMD_STRUCT = struct.Struct('<6f')
 
 def get_game_client_rect():
     hwnd = user32.FindWindowW(None, "BALL x PIT")
@@ -39,16 +44,16 @@ class BallXPitEnv(gym.Env):
     def __init__(self):
         super(BallXPitEnv, self).__init__()
         
-        # Двухканальное управление для нейросети:
-        # Канал 0: 9 действий движения (0: стоять, 1..8: направления)
-        # Канал 1: 110 квадратов прицеливания (сетка 11x10, адаптируется под 7, 9 и 11 колонок)
-        self.action_space = spaces.MultiDiscrete((9, 110))
+        # Непрерывное векторное управление (4 числа в диапазоне [-1.0 .. 1.0]):
+        # [0] move_x, [1] move_y — вектор движения
+        # [2] aim_x,  [3] aim_y  — вектор направления выстрела на 360°
+        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(4,), dtype=np.float32)
         
-        # 21 нормализованный признак строго в диапазоне [-1.0 .. 1.0]
-        self.observation_space = spaces.Box(low=-1.5, high=1.5, shape=(21,), dtype=np.float32)
+        # 26 нормализованных признаков (включая 4 угрозы и вектор лучшего выстрела best_aim_vx, best_aim_vy)
+        self.observation_space = spaces.Box(low=-1.5, high=1.5, shape=(26,), dtype=np.float32)
         
         self.mmf = mmap.mmap(-1, 1024, tagname="BallXPitBotMem")
-        self.raw_data = np.zeros(25, dtype=np.float32)
+        self.raw_data = np.zeros(30, dtype=np.float32)
         
         self.last_hp = 100.0
         self.last_xp = 0.0
@@ -61,7 +66,7 @@ class BallXPitEnv(gym.Env):
         self.max_steps_in_menu = 120
         self.survival_steps = 0
         self.aim_tick = 0
-        self.last_aim_sector = -1
+        self.last_aim_vec = (0.0, 1.0)
         self.last_frozen_state = None
         self.frozen_ticks = 0
 
@@ -77,7 +82,7 @@ class BallXPitEnv(gym.Env):
         self.kb_listener.start()
 
     def _to_screen(self, rel_x: float, rel_y: float):
-        # Жёсткий запрет на клики в правый верхний угол (кнопки скорости 1/4, 1/2, >, >>, >>>)
+        # Запрет на клики в правый верхний угол (кнопки скорости 1/4, 1/2, >, >>, >>>)
         if rel_x > 0.77 and rel_y < 0.09:
             rel_x = 0.50
             rel_y = 0.30
@@ -131,53 +136,65 @@ class BallXPitEnv(gym.Env):
         up_k = keyboard.is_pressed('w') or keyboard.is_pressed('up')
         down_k = keyboard.is_pressed('s') or keyboard.is_pressed('down')
 
-        move_act = 0
-        if up_k and left_k: move_act = 5
-        elif up_k and right_k: move_act = 6
-        elif down_k and left_k: move_act = 7
-        elif down_k and right_k: move_act = 8
-        elif left_k: move_act = 1
-        elif right_k: move_act = 2
-        elif up_k: move_act = 3
-        elif down_k: move_act = 4
+        move_x = (-1.0 if left_k else 0.0) + (1.0 if right_k else 0.0)
+        move_y = (-1.0 if down_k else 0.0) + (1.0 if up_k else 0.0)
+        m_len = math.hypot(move_x, move_y)
+        if m_len > 1.0:
+            move_x /= m_len
+            move_y /= m_len
 
-        aim_act = int(self.raw_data.item(24))
+        aim_x = float(self.raw_data.item(28))
+        aim_y = float(self.raw_data.item(29))
         if self.last_click is not None:
             cx, cy = self.last_click
             self.last_click = None
             left, top, w, h = get_game_client_rect()
             rel_x = (cx - left) / max(w, 1)
             rel_y = (cy - top) / max(h, 1)
-            col = int(np.clip(round((rel_x - 0.500) / 0.065 + 5), 0, 10))
-            row = int(np.clip(round((rel_y - 0.060) / ((0.850 - 0.060) / 9.0)), 0, 9))
-            aim_act = row * 11 + col
+            # Переводим экранный клик в мировые координаты ямы и берём направление от игрока
+            world_x = (rel_x - 0.500) / (0.195 / 7.1)
+            world_y = 8.8 - ((rel_y - 0.060) / (0.790 / 18.6))
+            px = float(self.raw_data.item(5))
+            py = float(self.raw_data.item(6))
+            dx = world_x - px
+            dy = world_y - py
+            d_len = math.hypot(dx, dy)
+            if d_len > 0.01:
+                aim_x = dx / d_len
+                aim_y = dy / d_len
 
-        return (move_act, aim_act)
+        return np.array([move_x, move_y, aim_x, aim_y], dtype=np.float32)
 
     def _send_to_plugin(self, active: bool, move_x: float, move_y: float, time_scale: float, ui_btn: int = -1):
-        msg = f"{time.time():.4f}|{1 if active else 0}|{move_x:.2f}|{move_y:.2f}|{time_scale:.2f}|{ui_btn}"
-        raw = msg.encode("utf-8")[:511]
-        padded = raw + b"\x00" * (512 - len(raw))
+        ts = float(time.monotonic() % 10000.0) + 1.0
+        packed = CMD_STRUCT.pack(
+            ts,
+            1.0 if active else 0.0,
+            float(move_x),
+            float(move_y),
+            float(time_scale),
+            float(ui_btn)
+        )
         self.mmf.seek(512)
-        self.mmf.write(padded)
+        self.mmf.write(packed)
 
     def _read_raw_from_plugin(self):
         try:
             self.mmf.seek(0)
-            raw = self.mmf.read(512).rstrip(b"\x00").decode("utf-8")
-            parts = raw.split(";")
-            if len(parts) == 25:
-                self.raw_data = np.array(tuple(float(x) for x in parts), dtype=np.float32)
+            buf = self.mmf.read(STATE_STRUCT.size)
+            if len(buf) == STATE_STRUCT.size:
+                vals = STATE_STRUCT.unpack(buf)
+                self.raw_data = np.asarray(vals, dtype=np.float32)
         except Exception:
             pass
         return self.raw_data.copy()
 
     def _normalize_obs(self, raw: np.ndarray) -> np.ndarray:
-        hp_ratio = np.clip(raw.item(1) / max(raw.item(2), 1.0), 0.0, 1.0)
-        xp_ratio = np.clip(raw.item(3) / max(raw.item(4), 1.0), 0.0, 1.0)
+        hp_ratio = float(np.clip(raw.item(1) / max(raw.item(2), 1.0), 0.0, 1.0))
+        xp_ratio = float(np.clip(raw.item(3) / max(raw.item(4), 1.0), 0.0, 1.0))
         
-        px_norm = np.clip(raw.item(5) / 7.2, -1.0, 1.0)
-        py_norm = np.clip(raw.item(6) / 10.0, -1.0, 1.0)
+        px_norm = float(np.clip(raw.item(5) / 7.2, -1.0, 1.0))
+        py_norm = float(np.clip(raw.item(6) / 10.0, -1.0, 1.0))
         
         has_gem = 1.0 if raw.item(7) > 0.5 else 0.0
         gdx = float(raw.item(8))
@@ -186,7 +203,7 @@ class BallXPitEnv(gym.Env):
         if has_gem > 0.5 and g_dist > 0.01:
             gem_dir_x = gdx / g_dist
             gem_dir_y = gdy / g_dist
-            gem_dist_norm = np.clip(g_dist / 12.0, 0.0, 1.0)
+            gem_dist_norm = float(np.clip(g_dist / 12.0, 0.0, 1.0))
         else:
             gem_dir_x, gem_dir_y, gem_dist_norm = 0.0, 0.0, 1.0
 
@@ -202,40 +219,60 @@ class BallXPitEnv(gym.Env):
         low_ex_norm = float(np.clip(raw.item(17) / 7.2, -1.0, 1.0)) if raw.item(18) < 50.0 else 0.0
         low_ey_norm = float(np.clip(raw.item(18) / 10.0, -1.0, 1.0)) if raw.item(18) < 50.0 else 1.0
 
+        # 4 ближайшие угрозы (снаряды, лучи, зоны)
         p1x, p1y = norm_vec(raw.item(20), raw.item(21))
         p2x, p2y = norm_vec(raw.item(22), raw.item(23))
+        p3x, p3y = norm_vec(raw.item(24), raw.item(25))
+        p4x, p4y = norm_vec(raw.item(26), raw.item(27))
 
-        best_aim_norm = (float(raw.item(24)) - 54.5) / 54.5
+        # Нормализованный вектор лучшего выстрела (на 360°) от плагина
+        b_vx = float(raw.item(28))
+        b_vy = float(raw.item(29))
+        b_len = math.hypot(b_vx, b_vy)
+        if b_len > 0.001:
+            best_aim_vx = float(np.clip(b_vx / b_len, -1.0, 1.0))
+            best_aim_vy = float(np.clip(b_vy / b_len, -1.0, 1.0))
+        else:
+            best_aim_vx, best_aim_vy = 0.0, 1.0
 
         return np.array((
             hp_ratio, xp_ratio, px_norm, py_norm,
             has_gem, gem_dir_x, gem_dir_y, gem_dist_norm,
             e1x, e1y, e2x, e2y, e3x, e3y,
             low_ex_norm, low_ey_norm,
-            p1x, p1y, p2x, p2y,
-            best_aim_norm
+            p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y,
+            best_aim_vx, best_aim_vy
         ), dtype=np.float32)
 
-    def _aim_by_cell(self, cell_idx: int):
-        """Наводит прицел в центр выбранного квадрата сетки 11x10 (индекс 0..109)"""
+    def _aim_by_vector(self, aim_x: float, aim_y: float, px: float, py: float, force_click: bool = False):
+        """Наводит прицел по непрерывному вектору (aim_x, aim_y) на 360° относительно позиции игрока (px, py)"""
+        vec_len = math.hypot(aim_x, aim_y)
+        if vec_len < 0.05:
+            dir_x, dir_y = 0.0, 1.0
+        else:
+            dir_x, dir_y = aim_x / vec_len, aim_y / vec_len
+
         self.aim_tick += 1
-        if self.aim_tick % 3 != 0 and cell_idx == self.last_aim_sector:
+        cos_diff = dir_x * self.last_aim_vec[0] + dir_y * self.last_aim_vec[1]
+        if not force_click and self.aim_tick % 2 != 0 and cos_diff > 0.995:
             return
-        self.last_aim_sector = cell_idx
+        self.last_aim_vec = (dir_x, dir_y)
 
-        safe_cell = max(0, min(109, int(cell_idx)))
-        col = safe_cell % 11  # 0..10 (col 5 = центр 0.500)
-        row = safe_cell // 11 # 0..9 (сверху вниз)
+        # Строим точку прицела на расстоянии 4.2 юнита от героя по вектору (dir_x, dir_y)
+        # и зажимаем её строго внутри стен боевой ямы (по горизонтали и вертикали)
+        aim_radius = 4.2
+        target_wx = float(np.clip(px + dir_x * aim_radius, -7.0, 7.0))
+        target_wy = float(np.clip(py + dir_y * aim_radius, -9.2, 8.8))
 
-        # Строго внутри стен игровой ямы на экране (от 0.305 слева до 0.695 справа при любой ширине сетки 7/9/11)
-        aim_rx = 0.305 + col * ((0.695 - 0.305) / 10.0)
-        aim_ry = 0.060 + row * ((0.850 - 0.060) / 9.0)
+        # Перевод мировых координат ямы в относительные экранные [0..1]
+        aim_rx = float(np.clip(0.500 + target_wx * (0.195 / 7.1), 0.305, 0.695))
+        aim_ry = float(np.clip(0.060 + (8.8 - target_wy) * (0.790 / 18.6), 0.060, 0.850))
 
         self.bot_acting = True
         try:
             pydirectinput.moveTo(*self._to_screen(aim_rx, aim_ry))
             pydirectinput.click()
-            time.sleep(0.03)
+            time.sleep(0.015)
         finally:
             self.bot_acting = False
 
@@ -245,25 +282,25 @@ class BallXPitEnv(gym.Env):
 
         current_raw = self._read_raw_from_plugin()
         current_state_code = int(current_raw.item(0))
-        cur_hp_check = float(current_raw.item(1))
-        tgt_xp_check = float(current_raw.item(4))
 
-        # Если GameMgr.I == null (игрок на базе или в главном меню) — ставим бота на паузу
+        # Если игрок на базе или в главном меню — ставим бота на паузу
         if current_state_code == 3:
             if not self.on_base:
                 self.on_base = True
                 print("\n[ПАУЗА] Бот на паузе — вы находитесь на базе (или в меню).")
             self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
             self.frozen_ticks = 0
-            time.sleep(0.2)
-            obs = self._normalize_obs(current_raw)
-            return obs, 0.0, False, False, info
+            time.sleep(0.15)
+            return self._normalize_obs(current_raw), 0.0, False, False, info
         elif self.on_base:
             self.on_base = False
             print("\n[СТАРТ] Вы вернулись в бой — бот возобновил работу!")
 
-        move_act = int(action.item(0)) if hasattr(action, "item") else int(action.__getitem__(0))
-        aim_act = int(action.item(1)) if hasattr(action, "item") else int(action.__getitem__(1))
+        act_arr = np.asarray(action, dtype=np.float32).flatten()
+        move_x = float(np.clip(act_arr[0], -1.0, 1.0))
+        move_y = float(np.clip(act_arr[1], -1.0, 1.0))
+        aim_x = float(np.clip(act_arr[2], -1.0, 1.0))
+        aim_y = float(np.clip(act_arr[3], -1.0, 1.0))
 
         if self.human_mode:
             recorded_action = self._get_human_action()
@@ -272,20 +309,18 @@ class BallXPitEnv(gym.Env):
         else:
             actual_override = getattr(self, "override_action", None)
             if actual_override is not None:
-                move_act = int(actual_override.__getitem__(0))
-                aim_act = int(actual_override.__getitem__(1))
+                move_x = float(actual_override[0])
+                move_y = float(actual_override[1])
+                aim_x = float(actual_override[2])
+                aim_y = float(actual_override[3])
 
-            move_x, move_y = 0.0, 0.0
-            if move_act == 1: move_x = -1.0
-            elif move_act == 2: move_x = 1.0
-            elif move_act == 3: move_y = 1.0
-            elif move_act == 4: move_y = -1.0
-            elif move_act == 5: move_x, move_y = -0.7, 0.7
-            elif move_act == 6: move_x, move_y = 0.7, 0.7
-            elif move_act == 7: move_x, move_y = -0.7, -0.7
-            elif move_act == 8: move_x, move_y = 0.7, -0.7
+            # Нормализуем вектор движения, если длина > 1
+            m_len = math.hypot(move_x, move_y)
+            if m_len > 1.0:
+                move_x /= m_len
+                move_y /= m_len
 
-            ui_btn_to_press = (move_act % 4) if current_state_code == 1 else -1
+            ui_btn_to_press = (int(abs(move_x * 10 + move_y * 3)) % 4) if current_state_code == 1 else -1
 
             self._send_to_plugin(
                 active=True,
@@ -296,11 +331,12 @@ class BallXPitEnv(gym.Env):
             )
 
             if current_state_code == 0:
-                # Проверяем, не стоит ли игра на паузе (окно Р/С/Р, чертежа или сундука)
+                px_cur = float(current_raw.item(5))
+                py_cur = float(current_raw.item(6))
                 check_vals = (
                     round(float(current_raw.item(3)), 3),
-                    round(float(current_raw.item(5)), 3),
-                    round(float(current_raw.item(6)), 3),
+                    round(px_cur, 3),
+                    round(py_cur, 3),
                     round(float(current_raw.item(10)), 3),
                     round(float(current_raw.item(11)), 3),
                 )
@@ -310,8 +346,10 @@ class BallXPitEnv(gym.Env):
                     self.last_frozen_state = check_vals
                     self.frozen_ticks = 0
 
-                # Сразу блокируем прицеливание при первом же кадре замирания и передаём управление плагину
-                if self.frozen_ticks >= 3:
+                # Если пошаговый герой (Тактик) ждёт выстрела (2-5 тиков без движения)
+                if 2 <= self.frozen_ticks <= 5 and int(current_raw.item(16)) > 0:
+                    self._aim_by_vector(aim_x, aim_y, px_cur, py_cur, force_click=True)
+                elif self.frozen_ticks >= 6:
                     self._send_to_plugin(
                         active=True,
                         move_x=0.0,
@@ -320,14 +358,13 @@ class BallXPitEnv(gym.Env):
                         ui_btn=self.frozen_ticks % 4
                     )
                 elif self.frozen_ticks == 0:
-                    self._aim_by_cell(aim_act)
+                    self._aim_by_vector(aim_x, aim_y, px_cur, py_cur, force_click=False)
 
             elif current_state_code == 1:
                 self.frozen_ticks = 0
-                # Плагин уже получил ui_btn выше и сам нажимает карточки, Р/С/Р, шары и "Да" в памяти
-                time.sleep(0.03)
+                time.sleep(0.02)
 
-        time.sleep(0.07)
+        time.sleep(0.05)
 
         raw = self._read_raw_from_plugin()
         obs = self._normalize_obs(raw)
@@ -345,21 +382,21 @@ class BallXPitEnv(gym.Env):
         pickup_count = int(raw.item(19))
         p1_dx = float(raw.item(20))
         p1_dy = float(raw.item(21))
-        best_aim = int(raw.item(24))
+        best_aim_vx = float(raw.item(28))
+        best_aim_vy = float(raw.item(29))
 
         reward = 0.0
         terminated = False
         truncated = False
 
         if state_code == 2:
-            # Даём плагину ~3.0 сек, чтобы пройти цепочку: "Хорошо" -> "Награда урожая" -> "Продолжить задание"
             if not self.human_mode:
                 for step_idx in range(10):
                     self._send_to_plugin(active=True, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=90 + step_idx)
-                    time.sleep(0.3)
+                    time.sleep(0.25)
                     recheck_raw = self._read_raw_from_plugin()
                     if int(recheck_raw.item(0)) != 2:
-                        reward += 15.0  # Бонус за победу над боссом и выход в бесконечный режим
+                        reward += 15.0
                         self.last_hp = float(recheck_raw.item(1))
                         self.last_xp = float(recheck_raw.item(3))
                         self.last_enemy_count = int(recheck_raw.item(16))
@@ -387,8 +424,12 @@ class BallXPitEnv(gym.Env):
             else:
                 reward += min(0.08 + (self.survival_steps * 0.0002), 0.35)
                 
-                if aim_act == best_aim:
-                    reward += 0.12
+                # Награда за совпадение направления выстрела с оптимальным вектором (косинусное сходство)
+                aim_len = math.hypot(aim_x, aim_y)
+                if aim_len > 0.05:
+                    cos_sim = (aim_x / aim_len) * best_aim_vx + (aim_y / aim_len) * best_aim_vy
+                    if cos_sim > 0.85:
+                        reward += 0.14 * cos_sim
 
                 if enemy_count < self.last_enemy_count:
                     killed = self.last_enemy_count - enemy_count
@@ -421,10 +462,9 @@ class BallXPitEnv(gym.Env):
                 if nearest_enemy_dist < 1.2:
                     reward -= 0.35
 
-                # Штраф за нахождение в опасной близости от вражеских стрел/угроз (в пределах кружка героя ~1.4 юнита)
-                nearest_proj_dist = math.hypot(float(raw.item(20)), float(raw.item(21)))
-                if nearest_proj_dist < 1.4:
-                    reward -= 0.45 * ((1.4 - nearest_proj_dist) / 1.4)
+                nearest_proj_dist = math.hypot(p1_dx, p1_dy)
+                if nearest_proj_dist < 1.5:
+                    reward -= 0.50 * ((1.5 - nearest_proj_dist) / 1.5)
 
                 if cur_hp < self.last_hp:
                     reward -= 2.0
@@ -451,11 +491,10 @@ class BallXPitEnv(gym.Env):
         self.in_menu = False
         self.on_base = False
         self.last_gem_dist = None
-        self.last_aim_sector = -1
+        self.last_aim_vec = (0.0, 1.0)
         self.last_frozen_state = None
         self.frozen_ticks = 0
 
-        # Ждём 5 секунд перед нажатием "Повторить", чтобы пользователь успел нажать "На базу"
         wait_start = time.time()
         while time.time() - wait_start < 5.0:
             self._update_human_mode_state()
@@ -464,11 +503,11 @@ class BallXPitEnv(gym.Env):
 
         if not self.human_mode:
             self._send_to_plugin(active=True, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=99)
-            time.sleep(0.4)
+            time.sleep(0.35)
             self._send_to_plugin(active=True, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=0)
-            time.sleep(0.4)
+            time.sleep(0.35)
             self._send_to_plugin(active=True, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=1)
-            time.sleep(0.8)
+            time.sleep(0.7)
 
         self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
         raw = self._read_raw_from_plugin()

@@ -1,4 +1,5 @@
 import os
+import shutil
 import time
 import math
 import keyboard
@@ -14,36 +15,66 @@ from ball_env import BallXPitEnv
 pydirectinput.PAUSE = 0
 pydirectinput.FAILSAFE = False
 
-def compute_smart_autopilot_action(obs_vec: np.ndarray):
+_idle_steps = 0
+
+# Предвычисленные 17 вариантов движения: (0, 0) + 16 направлений по кругу с шагом 22.5°
+_MOVE_CANDIDATES = [(0.0, 0.0)] + [
+    (math.cos(math.radians(deg)), math.sin(math.radians(deg)))
+    for deg in range(0, 360, 22)
+]
+
+def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
     """
-    Возвращает кортеж (move_action, aim_cell):
-    1. Движение: многофакторное уклонение с оценкой безопасных направлений (коридоров) + сбор самоцветов.
-    2. Прицеливание: лучший квадрат сетки (0..109) с учётом рикошетов.
+    Возвращает непрерывный вектор действий [move_x, move_y, aim_x, aim_y] в диапазоне [-1.0 .. 1.0]:
+    1. Движение: плавный выбор из 16 направлений с учётом 4 угроз, их скоростей и сбора самоцветов.
+    2. Прицеливание: непрерывный вектор (best_aim_vx, best_aim_vy) на 360° с учётом рикошетов.
     """
-    latest = obs_vec[-21:]
+    global _idle_steps
+
+    # Текущий кадр (последние 26 признаков) и предыдущий кадр из стека (для оценки скорости снарядов)
+    latest = obs_vec[-26:]
+    prev = obs_vec[-52:-26] if len(obs_vec) >= 52 else latest
+
     px_norm = float(latest.item(2))
     py_norm = float(latest.item(3))
     has_gem = float(latest.item(4)) > 0.5
     gem_dir_x = float(latest.item(5))
     gem_dir_y = float(latest.item(6))
 
-    # Собираем список всех активных угроз (снаряды и ближайшие враги)
+    d_px = px_norm - float(prev.item(2))
+    d_py = py_norm - float(prev.item(3))
+
+    # Собираем активные угрозы: (rel_x, rel_y, vel_x, vel_y, dist, radius, weight, is_proj)
     threats = []
-    # Снаряды / зоны (высокий радиус реакции и вес)
-    for idx_x, idx_y, radius, weight in ((16, 17, 0.24, 8.0), (18, 19, 0.22, 6.5)):
-        tx, ty = float(latest.item(idx_x)), float(latest.item(idx_y))
+
+    proj_configs = (
+        (16, 17, 0.25, 8.5),
+        (18, 19, 0.24, 7.5),
+        (20, 21, 0.22, 6.5),
+        (22, 23, 0.20, 5.5),
+    )
+    for idx_x, idx_y, radius, weight in proj_configs:
+        tx = float(latest.item(idx_x))
+        ty = float(latest.item(idx_y))
         dist = math.hypot(tx, ty)
         if 0.001 < dist < radius:
-            threats.append((tx, ty, dist, radius, weight, True))
+            ptx = float(prev.item(idx_x))
+            pty = float(prev.item(idx_y))
+            if 0.001 < math.hypot(ptx, pty) < 0.8 and math.hypot(tx - ptx, ty - pty) < 0.12:
+                vx = (tx - ptx) + d_px
+                vy = (ty - pty) + d_py
+            else:
+                vx, vy = 0.0, 0.0
+            threats.append((tx, ty, vx, vy, dist, radius, weight, True))
 
-    # Враги (средний приоритет)
     for idx_x, idx_y, radius, weight in ((8, 9, 0.45, 4.5), (10, 11, 0.40, 3.0), (12, 13, 0.35, 2.0)):
-        ex, ey = float(latest.item(idx_x)), float(latest.item(idx_y))
+        ex = float(latest.item(idx_x))
+        ey = float(latest.item(idx_y))
         dist = math.hypot(ex, ey)
         if 0.001 < dist < radius:
-            threats.append((ex, ey, dist, radius, weight, False))
+            threats.append((ex, ey, 0.0, 0.0, dist, radius, weight, False))
 
-    in_danger = any(t[5] for t in threats)  # Есть ли рядом снаряд
+    in_danger = any(t[7] for t in threats)
 
     # 1. Базовый вектор цели (самоцвет или возврат в безопасную нижнюю зону)
     goal_vx, goal_vy = 0.0, 0.0
@@ -56,111 +87,121 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray):
         goal_vx = (0.0 - px_norm) * 0.7
         goal_vy = (-0.82 - py_norm) * 0.7
 
-    # Если рядом снаряд — снижаем жадность к самоцветам, чтобы не лезть под пули
     if in_danger:
-        goal_vx *= 0.25
-        goal_vy *= 0.25
+        goal_vx *= 0.20
+        goal_vy *= 0.20
 
-    # 2. Оценка 8 возможных направлений движения (и стояния на месте)
-    # Выбираем направление с минимальным риском столкновения и максимальной пользой
-    directions = [
-        (0, 0.0, 0.0),      # Стоять
-        (1, -1.0, 0.0),     # Влево
-        (2, 1.0, 0.0),      # Вправо
-        (3, 0.0, 1.0),      # Вверх
-        (4, 0.0, -1.0),     # Вниз
-        (5, -0.707, 0.707), # Влево-вверх
-        (6, 0.707, 0.707),  # Вправо-вверх
-        (7, -0.707, -0.707),# Влево-вниз
-        (8, 0.707, -0.707)  # Вправо-вниз
-    ]
-
-    best_move = 0
+    # 2. Плавный выбор лучшего вектора движения из 17 кандидатов
+    best_dx, best_dy = 0.0, 0.0
     best_score = -1e9
-    step_sim = 0.08  # Прогноз смещения героя на ближайший тик
+    step_sim = 0.08
 
-    for move_id, dx, dy in directions:
+    for idx, (dx, dy) in enumerate(_MOVE_CANDIDATES):
         next_x = px_norm + dx * step_sim
         next_y = py_norm + dy * step_sim
 
-        # Жёсткий штраф за выход за пределы арены
         if next_x < -0.96 or next_x > 0.96 or next_y > 0.15 or next_y < -0.98:
             continue
 
-        # Полезность от движения к цели (самоцвету / центру)
         score = (dx * goal_vx + dy * goal_vy) * 1.5
 
-        # Штраф за приближение к любой угрозе в новой точке
-        for tx, ty, cur_dist, radius, weight, is_proj in threats:
-            # Вектор от новой позиции героя к угрозе
-            new_tx = tx - dx * step_sim
-            new_ty = ty - dy * step_sim
-            new_dist = math.hypot(new_tx, new_ty)
+        for tx, ty, vx, vy, cur_dist, radius, weight, is_proj in threats:
+            for future_step, time_mult in ((1.0, 1.0), (2.0, 0.65)):
+                fut_tx = (tx + vx * future_step) - dx * step_sim * future_step
+                fut_ty = (ty + vy * future_step) - dy * step_sim * future_step
+                fut_dist = math.hypot(fut_tx, fut_ty)
 
-            if new_dist < radius:
-                # Квадратичный рост опасности при сближении
-                danger = ((radius - new_dist) / radius) ** 2
-                score -= danger * weight * 10.0
+                if fut_dist < radius:
+                    danger = ((radius - fut_dist) / radius) ** 2
+                    score -= danger * weight * 10.0 * time_mult
 
-                # Дополнительный штраф, если шаг ведёт навстречу снаряду
-                if is_proj and new_dist < cur_dist:
-                    score -= weight * 3.0
+                    if is_proj and fut_dist < cur_dist:
+                        score -= weight * 2.5 * time_mult
 
-        # Небольшой бонус за сохранение позиции, если угроз вообще нет и цель рядом
-        if move_id == 0 and not threats:
+        if idx == 0 and not threats:
             score += 0.2
 
         if score > best_score:
             best_score = score
-            best_move = move_id
+            best_dx, best_dy = dx, dy
 
-    # 3. Восстанавливаем оптимальный квадрат сетки (0..109) из нормализованного сигнала
-    best_aim_cell = int(round(float(latest.item(20)) * 54.5 + 54.5))
-    best_aim_cell = max(0, min(109, best_aim_cell))
+    # 3. Защита от замирания в пошаговом режиме (Тактик)
+    if abs(best_dx) < 0.05 and abs(best_dy) < 0.05:
+        _idle_steps += 1
+        if _idle_steps > 4:
+            best_dx = 0.6 if px_norm < 0.0 else -0.6
+            best_dy = 0.0
+            _idle_steps = 0
+    else:
+        _idle_steps = 0
 
-    return (best_move, best_aim_cell)
+    # 4. Вектор прицеливания на 360° (индексы 24 и 25)
+    aim_vx = float(np.clip(latest.item(24), -1.0, 1.0))
+    aim_vy = float(np.clip(latest.item(25), -1.0, 1.0))
+    a_len = math.hypot(aim_vx, aim_vy)
+    if a_len > 0.001:
+        aim_vx /= a_len
+        aim_vy /= a_len
+    else:
+        aim_vx, aim_vy = 0.0, 1.0
+
+    return np.array([best_dx, best_dy, aim_vx, aim_vy], dtype=np.float32)
 
 
 class CyclicGuidanceCallback(BaseCallback):
-    def __init__(self, phase_duration=10.0, verbose=1):
+    """
+    Циклическое обучение с плавным затуханием доли автопилота (Curriculum):
+    Автопилот постепенно уступает управление нейросети (от 70% до 15%),
+    обучая её непрерывным векторам движения и прицеливания на 360°.
+    """
+    def __init__(self, cycle_duration=20.0, start_ratio=0.70, end_ratio=0.15, decay_steps=150000, verbose=1):
         super().__init__(verbose)
         self.recorded_obs = []
         self.recorded_actions = []
-        self.phase_duration = phase_duration
+        self.cycle_duration = cycle_duration
+        self.start_ratio = start_ratio
+        self.end_ratio = end_ratio
+        self.decay_steps = max(1, decay_steps)
         self.last_phase_is_autopilot = None
 
+    def _get_current_autopilot_ratio(self) -> float:
+        progress = min(1.0, self.num_timesteps / self.decay_steps)
+        return self.start_ratio - (self.start_ratio - self.end_ratio) * progress
+
     def _on_step(self) -> bool:
-        base_env = self.training_env.envs.__getitem__(0)
+        base_env = self.training_env.envs[0]
         if getattr(base_env, "on_base", False):
             base_env.override_action = None
             return True
 
-        cycle_pos = time.time() % (self.phase_duration * 2.0)
-        is_autopilot_phase = cycle_pos < self.phase_duration
+        ratio = self._get_current_autopilot_ratio()
+        cycle_pos = time.time() % self.cycle_duration
+        is_autopilot_phase = cycle_pos < (self.cycle_duration * ratio)
 
         if is_autopilot_phase != self.last_phase_is_autopilot:
             self.last_phase_is_autopilot = is_autopilot_phase
             if self.verbose > 0:
-                mode_name = "АВТОПИЛОТ-УЧИТЕЛЬ (сетка 11x10 + рикошеты)" if is_autopilot_phase else "НЕЙРОСЕТЬ (управляет сама)"
-                print(f"[ЦИКЛ 10с/10с] Фаза: {mode_name}")
+                pct = int(round(ratio * 100))
+                mode_name = f"АВТОПИЛОТ-УЧИТЕЛЬ (вектор 360°, доля {pct}%)" if is_autopilot_phase else f"НЕЙРОСЕТЬ (доля {100 - pct}%)"
+                print(f"[ЦИКЛ {int(self.cycle_duration)}с] Фаза: {mode_name}")
 
         infos = self.locals.get("infos", ())
 
         if len(infos) > 0:
-            info = infos.__getitem__(0)
+            info = infos[0]
             last_obs = self.model._last_obs
 
             if info.get("human_mode", False):
                 base_env.override_action = None
                 human_act = info.get("human_action")
                 if human_act is not None and last_obs is not None:
-                    single_obs = last_obs.__getitem__(0).copy()
+                    single_obs = last_obs[0].copy()
                     for _ in range(3):
                         self.recorded_obs.append(single_obs)
                         self.recorded_actions.append(human_act)
 
             elif is_autopilot_phase and last_obs is not None:
-                single_obs = last_obs.__getitem__(0).copy()
+                single_obs = last_obs[0].copy()
                 smart_act = compute_smart_autopilot_action(single_obs)
                 base_env.override_action = smart_act
                 self.recorded_obs.append(single_obs)
@@ -175,21 +216,22 @@ class CyclicGuidanceCallback(BaseCallback):
         return True
 
     def _train_on_guided_data(self):
-        obs_tensor, _ = self.model.policy.obs_to_tensor(np.array(self.recorded_obs, dtype=np.float32))
-        act_arr = np.array(self.recorded_actions, dtype=np.int64)
-        move_tensor = torch.as_tensor(act_arr[:, 0], dtype=torch.long, device=self.model.device)
-        aim_tensor = torch.as_tensor(act_arr[:, 1], dtype=torch.long, device=self.model.device)
+        obs_arr = np.asarray(self.recorded_obs, dtype=np.float32)
+        act_arr = np.asarray(self.recorded_actions, dtype=np.float32)
+
+        obs_tensor, _ = self.model.policy.obs_to_tensor(obs_arr)
+        target_actions = torch.as_tensor(act_arr, dtype=torch.float32, device=self.model.device)
 
         self.model.policy.train()
         for _ in range(3):
             distribution = self.model.policy.get_distribution(obs_tensor)
-            # У MultiDiscrete два распределения: 0 — движение (9), 1 — квадрат сетки (110)
-            logits_move = distribution.distribution.__getitem__(0).logits
-            logits_aim = distribution.distribution.__getitem__(1).logits
-            loss = F.cross_entropy(logits_move, move_tensor) + F.cross_entropy(logits_aim, aim_tensor)
+            # Для непрерывного Box(4,) используем среднее нормального распределения (mean)
+            pred_actions = distribution.distribution.mean
+            loss = F.smooth_l1_loss(pred_actions, target_actions)
 
             self.model.policy.optimizer.zero_grad()
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.model.policy.parameters(), 0.5)
             self.model.policy.optimizer.step()
 
         self.recorded_obs.clear()
@@ -212,28 +254,36 @@ class StopOnKeyCallback(BaseCallback):
 os.makedirs("models", exist_ok=True)
 os.makedirs("logs", exist_ok=True)
 
-MODEL_PATH = "models/ball_x_pit_ricochet_saved"
+MODEL_PATH = "models/ball_x_pit_vec360_saved"
 
-print("Запуск через 3 секунды! Убедитесь, что игра запущена с плагином BepInEx...")
+print("Запуск через 3 секунды! Убедитесь, что игра запущена с плагином BepInEx (30 float)...")
 time.sleep(3)
 
-env = DummyVecEnv(list((lambda: BallXPitEnv(),)))
+env = DummyVecEnv([lambda: BallXPitEnv()])
 env = VecFrameStack(env, n_stack=4)
 
 checkpoint_callback = CheckpointCallback(
     save_freq=10000,
     save_path="./models/",
-    name_prefix="ball_x_pit_ricochet"
+    name_prefix="ball_x_pit_vec360"
 )
 stop_callback = StopOnKeyCallback(stop_key="f12")
-cyclic_callback = CyclicGuidanceCallback(phase_duration=10.0)
-callbacks = CallbackList(list((checkpoint_callback, stop_callback, cyclic_callback)))
+cyclic_callback = CyclicGuidanceCallback(cycle_duration=20.0, start_ratio=0.70, end_ratio=0.15, decay_steps=150000)
+callbacks = CallbackList([checkpoint_callback, stop_callback, cyclic_callback])
 
+model = None
 if os.path.exists(MODEL_PATH + ".zip"):
-    print(f"[ИНФО] Загружаем модель {MODEL_PATH}.zip для продолжения обучения...")
-    model = PPO.load(MODEL_PATH, env=env, tensorboard_log="./logs/")
-else:
-    print("[ИНФО] Создаём новую нейросеть (MultiDiscrete: Движение + Сетка 11x10)...")
+    try:
+        print(f"[ИНФО] Загружаем векторную модель {MODEL_PATH}.zip...")
+        model = PPO.load(MODEL_PATH, env=env, tensorboard_log="./logs/")
+        print("[ИНФО] Модель успешно загружена для продолжения обучения!")
+    except ValueError as e:
+        backup_path = f"{MODEL_PATH}_backup_{int(time.time())}.zip"
+        shutil.move(MODEL_PATH + ".zip", backup_path)
+        print(f"[ВНИМАНИЕ] Несовпадение размерностей ({e}). Резервная копия: {backup_path}")
+
+if model is None:
+    print("[ИНФО] Создаём новую нейросеть (Box(4): move_x, move_y, aim_x, aim_y на 360°)...")
     model = PPO(
         "MlpPolicy",
         env,
@@ -245,7 +295,7 @@ else:
         ent_coef=0.005
     )
 
-print("\n=== ЦИКЛИЧЕСКОЕ ОБУЧЕНИЕ (10 СЕК АВТОПИЛОТ-СЕТКА / 10 СЕК НЕЙРОСЕТЬ) ===")
+print("\n=== ЦИКЛИЧЕСКОЕ ОБУЧЕНИЕ (ВЕКТОРНОЕ УПРАВЛЕНИЕ И ПРИЦЕЛИВАНИЕ 360°) ===")
 print("  WASD / Мышь — Ручной перехват управления в любой момент")
 print("  F12         — Остановить обучение и сохранить модель\n")
 
