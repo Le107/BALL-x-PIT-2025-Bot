@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Runtime.InteropServices;
-using System.Text;
 using BepInEx;
 using BepInEx.Unity.IL2CPP;
 using Il2CppInterop.Runtime.Injection;
@@ -11,12 +9,12 @@ using UnityEngine.EventSystems;
 
 namespace BallXPitBotPlugin
 {
-    [BepInPlugin("com.user.ballxpit.botbridge", "BallXPit RL Bot Bridge", "1.0.0")]
+    [BepInPlugin("com.user.ballxpit.botbridge", "BallXPit RL Bot Bridge", "1.1.0")]
     public class Plugin : BasePlugin
     {
         public override void Load()
         {
-            Log.LogInfo("Загрузка плагина BallXPit RL Bot Bridge...");
+            Log.LogInfo("Загрузка плагина BallXPit RL Bot Bridge v1.1 (Binary Optimized)...");
             ClassInjector.RegisterTypeInIl2Cpp<BotBridgeBehaviour>();
             var go = new GameObject("BallXPitBotBridgeObj");
             UnityEngine.Object.DontDestroyOnLoad(go);
@@ -52,9 +50,17 @@ namespace BallXPitBotPlugin
         private int _uiBtnIndex = -1;
         private int _ballPickCursor = 0;
         private float _arenaHalfWidth = 4.50f;
-        private string _lastCmdTimestamp = "";
+        private float _lastCmdTimestamp = -1f;
         private float _lastCmdTime = 0f;
         private float _nextAutoUiTime = 0f;
+
+        // Предвыделенные буферы без GC-аллокаций
+        private readonly float[] _stateOut = new float[30];
+        private readonly float[] _cmdIn = new float[6];
+        private readonly List<Vector2> _enemyPositions = new List<Vector2>(64);
+        private readonly List<Vector2> _projectileThreats = new List<Vector2>(64);
+        private readonly List<Transform> _cachedHazardTransforms = new List<Transform>(32);
+        private int _transformScanCounter = 0;
 
         private static readonly BepInEx.Logging.ManualLogSource _scanLog = BepInEx.Logging.Logger.CreateLogSource("BotScan");
 
@@ -140,7 +146,8 @@ namespace BallXPitBotPlugin
 
                         if (nearPlayer || nl.Contains("yeti") || nl.Contains("queen") || nl.Contains("ice") ||
                             nl.Contains("proj") || nl.Contains("warn") || nl.Contains("zone") || nl.Contains("wave") ||
-                            nl.Contains("bullet") || nl.Contains("spike") || nl.Contains("hazard") || nl.Contains("attack"))
+                            nl.Contains("bullet") || nl.Contains("spike") || nl.Contains("hazard") || nl.Contains("attack") ||
+                            nl.Contains("fire") || nl.Contains("arrow"))
                         {
                             string pName = (tr.parent != null) ? tr.parent.name + "/" : "";
                             _scanLog.LogInfo($"  [Obj] {pName}{n} | pos=({p.x:F2}, {p.y:F2}) | scale=({tr.localScale.x:F1}, {tr.localScale.y:F1})");
@@ -159,29 +166,23 @@ namespace BallXPitBotPlugin
         {
             try
             {
-                byte[] buf = (byte[])Array.CreateInstance(typeof(byte), 512);
-                Marshal.Copy(IntPtr.Add(_pBuf, 512), buf, 0, 512);
-                string msg = Encoding.UTF8.GetString(buf).TrimEnd('\0');
-
-                if (!string.IsNullOrEmpty(msg))
+                // Читаем 6 float напрямую со смещения 512 байт: [timestamp, active, moveX, moveY, timeScale, uiBtn]
+                Marshal.Copy(IntPtr.Add(_pBuf, 512), _cmdIn, 0, 6);
+                float ts = _cmdIn[0];
+                if (ts > 0f)
                 {
-                    string[] parts = msg.Split('|');
-                    if (parts.Length >= 6)
-                    {
-                        string ts = parts.GetValue(0)?.ToString() ?? "";
-                        _botActive = parts.GetValue(1)?.ToString() == "1";
-                        _cmdMoveX = float.Parse(parts.GetValue(2)!.ToString()!, CultureInfo.InvariantCulture);
-                        _cmdMoveY = float.Parse(parts.GetValue(3)!.ToString()!, CultureInfo.InvariantCulture);
-                        _targetTimeScale = float.Parse(parts.GetValue(4)!.ToString()!, CultureInfo.InvariantCulture);
-                        int requestedBtn = int.Parse(parts.GetValue(5)!.ToString()!, CultureInfo.InvariantCulture);
+                    _botActive = _cmdIn[1] > 0.5f;
+                    _cmdMoveX = _cmdIn[2];
+                    _cmdMoveY = _cmdIn[3];
+                    _targetTimeScale = _cmdIn[4];
+                    int requestedBtn = Mathf.RoundToInt(_cmdIn[5]);
 
-                        if (ts != _lastCmdTimestamp && requestedBtn >= 0)
-                        {
-                            _uiBtnIndex = requestedBtn;
-                        }
-                        _lastCmdTimestamp = ts;
-                        _lastCmdTime = Time.unscaledTime;
+                    if (Mathf.Abs(ts - _lastCmdTimestamp) > 0.0001f && requestedBtn >= 0)
+                    {
+                        _uiBtnIndex = requestedBtn;
                     }
+                    _lastCmdTimestamp = ts;
+                    _lastCmdTime = Time.unscaledTime;
                 }
             }
             catch { }
@@ -289,7 +290,6 @@ namespace BallXPitBotPlugin
 
                 if (reviveBtns.Count > 0)
                 {
-                    // Сортируем по вертикали (Y по убыванию): самая верхняя кнопка в списке — это "Да"
                     reviveBtns.Sort((a, b) => b.transform.position.y.CompareTo(a.transform.position.y));
                     var btnYes = (CoolButton)reviveBtns.ToArray().GetValue(0)!;
                     SimulatePointerClick(btnYes.gameObject);
@@ -553,7 +553,7 @@ namespace BallXPitBotPlugin
                 }
 
                 // 1. Собираем позиции всех живых врагов на арене
-                var enemyPositions = new List<Vector2>();
+                _enemyPositions.Clear();
                 float lowestEnemyX = 0f;
                 float lowestEnemyY = 99f;
 
@@ -563,7 +563,7 @@ namespace BallXPitBotPlugin
                     if (en != null && en.gameObject.activeInHierarchy)
                     {
                         Vector3 ep = en.transform.position;
-                        enemyPositions.Add(new Vector2(ep.x, ep.y));
+                        _enemyPositions.Add(new Vector2(ep.x, ep.y));
                         if (ep.y < lowestEnemyY)
                         {
                             lowestEnemyY = ep.y;
@@ -572,8 +572,8 @@ namespace BallXPitBotPlugin
                     }
                 }
 
-                int enemyCount = enemyPositions.Count;
-                enemyPositions.Sort((a, b) =>
+                int enemyCount = _enemyPositions.Count;
+                _enemyPositions.Sort((a, b) =>
                 {
                     float da = (a.x - px) * (a.x - px) + (a.y - py) * (a.y - py);
                     float db = (b.x - px) * (b.x - px) + (b.y - py) * (b.y - py);
@@ -581,12 +581,12 @@ namespace BallXPitBotPlugin
                 });
 
                 float e1x = 99f, e1y = 99f, e2x = 99f, e2y = 99f, e3x = 99f, e3y = 99f;
-                if (enemyPositions.Count > 0) { var e = (Vector2)enemyPositions.ToArray().GetValue(0)!; e1x = e.x - px; e1y = e.y - py; }
-                if (enemyPositions.Count > 1) { var e = (Vector2)enemyPositions.ToArray().GetValue(1)!; e2x = e.x - px; e2y = e.y - py; }
-                if (enemyPositions.Count > 2) { var e = (Vector2)enemyPositions.ToArray().GetValue(2)!; e3x = e.x - px; e3y = e.y - py; }
+                if (_enemyPositions.Count > 0) { var e = _enemyPositions[0]; e1x = e.x - px; e1y = e.y - py; }
+                if (_enemyPositions.Count > 1) { var e = _enemyPositions[1]; e2x = e.x - px; e2y = e.y - py; }
+                if (_enemyPositions.Count > 2) { var e = _enemyPositions[2]; e3x = e.x - px; e3y = e.y - py; }
 
-                // 2. Собираем угрозы от стрел, ледяной змейки, щитов, лучей лазеров, красных зон босса, руки скелета и артиллерии
-                var projectileThreats = new List<Vector2>();
+                // 2. Собираем угрозы от стрел, ледяной змейки, щитов, лучей лазеров и кэшированных Transform-угроз
+                _projectileThreats.Clear();
 
                 var arrows = UnityEngine.Object.FindObjectsOfType<ArrowObj>();
                 foreach (var arr in arrows)
@@ -594,18 +594,17 @@ namespace BallXPitBotPlugin
                     if (arr != null && arr.gameObject.activeInHierarchy)
                     {
                         Vector3 ap = arr.transform.position;
-                        projectileThreats.Add(new Vector2(ap.x, ap.y));
+                        _projectileThreats.Add(new Vector2(ap.x, ap.y));
                     }
                 }
 
-                // Сегменты ледяной змейки Ледовой королевы (ShieldArrowObj(Clone))
                 var iceShields = UnityEngine.Object.FindObjectsOfType<GridPieceObjYetiQueenShield>();
                 foreach (var sh in iceShields)
                 {
                     if (sh != null && sh.gameObject.activeInHierarchy)
                     {
                         Vector3 sp = sh.transform.position;
-                        projectileThreats.Add(new Vector2(sp.x, sp.y));
+                        _projectileThreats.Add(new Vector2(sp.x, sp.y));
                     }
                 }
 
@@ -621,7 +620,7 @@ namespace BallXPitBotPlugin
                         gName.Contains("warn") || gName.Contains("telegraph") || gName.Contains("zone"))
                     {
                         Vector3 gpPos = gpObj.transform.position;
-                        projectileThreats.Add(new Vector2(gpPos.x, gpPos.y));
+                        _projectileThreats.Add(new Vector2(gpPos.x, gpPos.y));
                     }
                 }
 
@@ -641,42 +640,66 @@ namespace BallXPitBotPlugin
                             float proj = Mathf.Clamp(Vector2.Dot(toPlayer, dir2D), 0f, len);
                             Vector2 closestPointOnBeam = new Vector2(start.x, start.y) + dir2D * proj;
 
-                            // Если герой стоит почти ровно на красном луче — сдвигаем точку угрозы чуть вбок,
-                            // чтобы гарантированно вытолкнуть героя перпендикулярно с линии прицела
                             Vector2 diff = closestPointOnBeam - new Vector2(px, py);
                             if (diff.sqrMagnitude < 0.12f)
                             {
                                 Vector2 perp = new Vector2(-dir2D.y, dir2D.x);
-                                float side = (px > 0f) ? 1f : -1f; // толкаем ближе к центру арены
+                                float side = (px > 0f) ? 1f : -1f;
                                 closestPointOnBeam += perp * (0.4f * side);
                             }
 
-                            projectileThreats.Add(closestPointOnBeam);
+                            _projectileThreats.Add(closestPointOnBeam);
                         }
                     }
                 }
 
-                // Красные прямоугольные зоны удара босса, лучи прицеливания (Laser Warning) и падающие враги
-                var allTransforms = UnityEngine.Object.FindObjectsOfType<Transform>();
-                foreach (var tr in allTransforms)
+                // Сканируем все Transform сцены раз в 3 кадра, а между ними обновляем позиции из кэша
+                _transformScanCounter++;
+                if (_transformScanCounter >= 3)
                 {
+                    _transformScanCounter = 0;
+                    _cachedHazardTransforms.Clear();
+                    var allTransforms = UnityEngine.Object.FindObjectsOfType<Transform>();
+                    foreach (var tr in allTransforms)
+                    {
+                        if (tr == null || !tr.gameObject.activeInHierarchy)
+                            continue;
+
+                        string objName = tr.gameObject.name;
+                        if (objName.StartsWith("Danger area rect") ||
+                            objName.StartsWith("Laser Warning") ||
+                            objName.StartsWith("EnemyFalling trail") ||
+                            objName.StartsWith("BigVenomObj") ||
+                            objName.StartsWith("VenomObj") ||
+                            objName.StartsWith("Fireball(") ||
+                            objName.StartsWith("HolyArrowObj(") ||
+                            objName.StartsWith("HomingArrowObj("))
+                        {
+                            _cachedHazardTransforms.Add(tr);
+                        }
+                    }
+                }
+
+                for (int i = _cachedHazardTransforms.Count - 1; i >= 0; i--)
+                {
+                    Transform tr = _cachedHazardTransforms[i];
                     if (tr == null || !tr.gameObject.activeInHierarchy)
+                    {
+                        _cachedHazardTransforms.RemoveAt(i);
                         continue;
+                    }
 
                     string objName = tr.gameObject.name;
-
                     if (objName.StartsWith("Danger area rect"))
                     {
                         Vector3 center3 = tr.position;
                         Vector2 center = new Vector2(center3.x, center3.y);
-
                         Vector3 r3 = tr.right;
                         Vector2 dirRight = new Vector2(r3.x, r3.y);
                         if (dirRight.sqrMagnitude < 0.001f) dirRight = Vector2.right;
                         else dirRight.Normalize();
 
                         Vector2 dirUp = new Vector2(-dirRight.y, dirRight.x);
-
                         float halfLen = Mathf.Max(tr.localScale.x * 0.5f, 1.0f);
                         float halfWidth = Mathf.Max(tr.localScale.y * 0.5f, 0.5f);
 
@@ -688,14 +711,12 @@ namespace BallXPitBotPlugin
                         {
                             float clampedAlong = Mathf.Clamp(along, -halfLen, halfLen);
                             Vector2 closestOnAxis = center + dirRight * clampedAlong;
-
                             if (Mathf.Abs(perp) < 0.25f)
                             {
                                 float pushSide = (py > -4.0f) ? 1f : -1f;
                                 closestOnAxis += dirUp * (0.4f * pushSide);
                             }
-
-                            projectileThreats.Add(closestOnAxis);
+                            _projectileThreats.Add(closestOnAxis);
                         }
                     }
                     else if (objName.StartsWith("Laser Warning"))
@@ -705,7 +726,6 @@ namespace BallXPitBotPlugin
                         {
                             Vector3 center3 = quad.position;
                             Vector2 center = new Vector2(center3.x, center3.y);
-
                             Vector3 r3 = quad.right;
                             Vector2 dirRight = new Vector2(r3.x, r3.y);
                             if (dirRight.sqrMagnitude < 0.001f) dirRight = Vector2.right;
@@ -718,47 +738,38 @@ namespace BallXPitBotPlugin
                             float along = Vector2.Dot(rel, dirRight);
                             float perp = Vector2.Dot(rel, dirUp);
 
-                            // Проверяем, что игрок находится в пределах длины луча и близко к нему (в радиусе 2.2 юнита)
                             if (Mathf.Abs(along) <= halfLen + 0.5f && Mathf.Abs(perp) <= 2.2f)
                             {
                                 float clampedAlong = Mathf.Clamp(along, -halfLen, halfLen);
                                 Vector2 closestOnBeam = center + dirRight * clampedAlong;
-
-                                // Если герой стоит почти прямо на красном луче — сдвигаем точку угрозы чуть в сторону,
-                                // чтобы гарантированно вытолкнуть героя перпендикулярно с линии прицела
                                 if (Mathf.Abs(perp) < 0.35f)
                                 {
-                                    // Толкаем в сторону центра арены, чтобы не вжать героя в стену
                                     float testSide = (Vector2.Dot(new Vector2(-px, 0f), dirUp) >= 0f) ? -1f : 1f;
                                     closestOnBeam += dirUp * (0.45f * testSide);
                                 }
-
-                                projectileThreats.Add(closestOnBeam);
+                                _projectileThreats.Add(closestOnBeam);
                             }
                         }
                     }
-                    else if (objName.StartsWith("EnemyFalling trail"))
+                    else
                     {
-                        Vector3 fp = tr.position;
-                        projectileThreats.Add(new Vector2(fp.x, fp.y));
-                    }
-                    else if (objName.StartsWith("BigVenomObj") || objName.StartsWith("VenomObj"))
-                    {
-                        Vector3 vp = tr.position;
-                        projectileThreats.Add(new Vector2(vp.x, vp.y));
+                        Vector3 hpPos = tr.position;
+                        _projectileThreats.Add(new Vector2(hpPos.x, hpPos.y));
                     }
                 }
 
-                projectileThreats.Sort((a, b) =>
+                _projectileThreats.Sort((a, b) =>
                 {
                     float da = (a.x - px) * (a.x - px) + (a.y - py) * (a.y - py);
                     float db = (b.x - px) * (b.x - px) + (b.y - py) * (b.y - py);
                     return da.CompareTo(db);
                 });
 
-                float p1x = 99f, p1y = 99f, p2x = 99f, p2y = 99f;
-                if (projectileThreats.Count > 0) { var p = (Vector2)projectileThreats.ToArray().GetValue(0)!; p1x = p.x - px; p1y = p.y - py; }
-                if (projectileThreats.Count > 1) { var p = (Vector2)projectileThreats.ToArray().GetValue(1)!; p2x = p.x - px; p2y = p.y - py; }
+                float p1x = 99f, p1y = 99f, p2x = 99f, p2y = 99f, p3x = 99f, p3y = 99f, p4x = 99f, p4y = 99f;
+                if (_projectileThreats.Count > 0) { var p = _projectileThreats[0]; p1x = p.x - px; p1y = p.y - py; }
+                if (_projectileThreats.Count > 1) { var p = _projectileThreats[1]; p2x = p.x - px; p2y = p.y - py; }
+                if (_projectileThreats.Count > 2) { var p = _projectileThreats[2]; p3x = p.x - px; p3y = p.y - py; }
+                if (_projectileThreats.Count > 3) { var p = _projectileThreats[3]; p4x = p.x - px; p4y = p.y - py; }
 
                 // 3. Ищем самый нижний безопасный самоцвет вплоть до самого дна арены (y = -9.8f)
                 float gemDx = 0f, gemDy = 0f;
@@ -779,12 +790,12 @@ namespace BallXPitBotPlugin
                         continue;
 
                     float minEnemyDistSq = 9999f;
-                    foreach (var ep in enemyPositions)
+                    foreach (var ep in _enemyPositions)
                     {
                         float dSq = (gp.x - ep.x) * (gp.x - ep.x) + (gp.y - ep.y) * (gp.y - ep.y);
                         if (dSq < minEnemyDistSq) minEnemyDistSq = dSq;
                     }
-                    foreach (var pr in projectileThreats)
+                    foreach (var pr in _projectileThreats)
                     {
                         float dSq = (gp.x - pr.x) * (gp.x - pr.x) + (gp.y - pr.y) * (gp.y - pr.y);
                         if (dSq < minEnemyDistSq) minEnemyDistSq = dSq;
@@ -811,7 +822,7 @@ namespace BallXPitBotPlugin
                     gemDy = bestGemPos.y - py;
                 }
 
-                // Автоматически определяем текущую ширину арены (7, 9 или 11 колонок)
+                // Автоматически определяем ширину арены (7, 9 или 11 колонок)
                 if (stateCode == 2 || stateCode == 3)
                 {
                     _arenaHalfWidth = 4.50f;
@@ -819,7 +830,7 @@ namespace BallXPitBotPlugin
                 else if (stateCode == 0)
                 {
                     float maxAbsX = Mathf.Abs(px);
-                    foreach (var ep in enemyPositions)
+                    foreach (var ep in _enemyPositions)
                     {
                         if (Mathf.Abs(ep.x) > maxAbsX) maxAbsX = Mathf.Abs(ep.x);
                     }
@@ -835,41 +846,57 @@ namespace BallXPitBotPlugin
                 int minCol = (_arenaHalfWidth > 6.5f) ? 0 : ((_arenaHalfWidth > 5.2f) ? 1 : 2);
                 int maxCol = 10 - minCol;
 
-                // 4. Прицеливание по сетке 11x10 (110 квадратов, индекс 0..109)
-                int bestAimCell = 60;
+                // 4. Векторное прицеливание на 360° (шаг 4° + прямой выстрел в опасного врага)
+                float bestAimVx = 0f;
+                float bestAimVy = 1f;
                 float bestAimScore = -9999f;
 
-                if (enemyPositions.Count > 0 && lowestEnemyY < 50f)
+                if (_enemyPositions.Count > 0)
                 {
                     float wallLeft = -_arenaHalfWidth;
                     float wallRight = _arenaHalfWidth;
+                    float wallTop = 10.2f;
+                    float wallBottom = -9.6f;
 
-                    for (int cell = 0; cell < 110; cell++)
+                    // Находим самого опасного врага (самый нижний, либо критически близкий к игроку)
+                    Vector2 targetEnemy = new Vector2(lowestEnemyX, lowestEnemyY);
+                    if (_enemyPositions.Count > 0)
                     {
-                        int col = cell % 11;
-                        if (col < minCol || col > maxCol) continue;
+                        Vector2 closest = _enemyPositions[0];
+                        float distClosestSq = (closest.x - px) * (closest.x - px) + (closest.y - py) * (closest.y - py);
+                        if (distClosestSq < 6.25f) // ближе 2.5 юнитов — приоритет самообороне на 360°
+                        {
+                            targetEnemy = closest;
+                        }
+                    }
 
-                        int row = cell / 11;
-
-                        float cellWorldX = (col - 5) * 1.2833f;
-                        float cellWorldY = 8.8f - row * (16.8f / 9f);
-
-                        Vector2 toCell = new Vector2(cellWorldX - px, cellWorldY - py);
-                        if (toCell.sqrMagnitude < 0.05f) continue;
-
-                        Vector2 dir = toCell.normalized;
-                        if (dir.y < -0.15f) continue;
+                    // Проверяем 90 направлений по кругу (360°) + точное направление на приоритетного врага
+                    for (int i = 0; i <= 90; i++)
+                    {
+                        Vector2 dir;
+                        if (i == 90)
+                        {
+                            Vector2 toTarget = new Vector2(targetEnemy.x - px, targetEnemy.y - py);
+                            if (toTarget.sqrMagnitude < 0.001f) continue;
+                            dir = toTarget.normalized;
+                        }
+                        else
+                        {
+                            float rad = (i * 4f) * Mathf.Deg2Rad;
+                            dir = new Vector2(Mathf.Cos(rad), Mathf.Sin(rad));
+                        }
 
                         Vector2 curPos = new Vector2(px, py);
-                        bool hitLowestFirst = false;
-                        float minDistToLowestSq = 9999f;
-                        float crowdScoreAfterHit = 0f;
+                        bool hitPriorityFirst = false;
+                        float minDistToPrioritySq = 9999f;
+                        float crowdScore = 0f;
                         int bounces = 0;
-                        float stepDist = 0.38f;
+                        float stepDist = 0.55f;
 
-                        for (int step = 1; step <= 68; step++)
+                        for (int step = 1; step <= 44; step++)
                         {
                             curPos += dir * stepDist;
+
                             if (curPos.x <= wallLeft)
                             {
                                 curPos.x = wallLeft + (wallLeft - curPos.x);
@@ -883,74 +910,97 @@ namespace BallXPitBotPlugin
                                 bounces++;
                             }
 
-                            if (curPos.y > 10.5f || curPos.y < -10.0f || bounces > 5) break;
-
-                            float dLowSq = (curPos.x - lowestEnemyX) * (curPos.x - lowestEnemyX) +
-                                           (curPos.y - lowestEnemyY) * (curPos.y - lowestEnemyY);
-                            if (dLowSq < minDistToLowestSq)
-                                minDistToLowestSq = dLowSq;
-
-                            if (dLowSq < 1.25f)
+                            if (curPos.y >= wallTop)
                             {
-                                hitLowestFirst = true;
+                                curPos.y = wallTop - (curPos.y - wallTop);
+                                dir.y = -dir.y;
+                                bounces++;
+                            }
+                            else if (curPos.y <= wallBottom)
+                            {
+                                curPos.y = wallBottom + (wallBottom - curPos.y);
+                                dir.y = -dir.y;
+                                bounces++;
                             }
 
-                            foreach (var ep in enemyPositions)
+                            if (bounces > 5) break;
+
+                            float dPrioSq = (curPos.x - targetEnemy.x) * (curPos.x - targetEnemy.x) +
+                                            (curPos.y - targetEnemy.y) * (curPos.y - targetEnemy.y);
+                            if (dPrioSq < minDistToPrioritySq)
+                                minDistToPrioritySq = dPrioSq;
+
+                            if (dPrioSq < 1.35f)
+                                hitPriorityFirst = true;
+
+                            foreach (var ep in _enemyPositions)
                             {
                                 float dSq = (curPos.x - ep.x) * (curPos.x - ep.x) + (curPos.y - ep.y) * (curPos.y - ep.y);
-                                if (dSq < 1.1f)
+                                if (dSq < 1.2f)
                                 {
-                                    float bounceMult = 1.0f + (bounces * 0.65f);
-                                    crowdScoreAfterHit += bounceMult;
+                                    crowdScore += 1.0f + (bounces * 0.65f);
                                 }
                             }
                         }
 
-                        float totalScore = hitLowestFirst
-                            ? (1000f + crowdScoreAfterHit)
-                            : (-minDistToLowestSq + crowdScoreAfterHit * 0.1f);
+                        // Небольшой бонус за выстрелы вверх при равных условиях, но свободный огонь на 360° при угрозе
+                        float totalScore = hitPriorityFirst
+                            ? (1000f + crowdScore)
+                            : (-minDistToPrioritySq + crowdScore * 0.12f);
 
                         if (totalScore > bestAimScore)
                         {
                             bestAimScore = totalScore;
-                            bestAimCell = cell;
+                            // Сохраняем исходное направление выстрела (до рикошетов)
+                            if (i == 90)
+                            {
+                                Vector2 orig = new Vector2(targetEnemy.x - px, targetEnemy.y - py).normalized;
+                                bestAimVx = orig.x;
+                                bestAimVy = orig.y;
+                            }
+                            else
+                            {
+                                float rad = (i * 4f) * Mathf.Deg2Rad;
+                                bestAimVx = Mathf.Cos(rad);
+                                bestAimVy = Mathf.Sin(rad);
+                            }
                         }
                     }
                 }
 
-                // Пишем 25 чисел в память
-                var sb = new StringBuilder();
-                sb.Append(stateCode).Append(';')
-                  .Append(hp.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(maxHp.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(xp.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(tgtXp.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(px.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(py.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(hasGem.ToString("F0", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(gemDx.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(gemDy.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(e1x.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(e1y.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(e2x.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(e2y.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(e3x.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(e3y.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(enemyCount).Append(';')
-                  .Append(lowestEnemyX.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(lowestEnemyY.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(pickupCount).Append(';')
-                  .Append(p1x.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(p1y.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(p2x.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(p2y.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
-                  .Append(bestAimCell);
-                string payload = sb.ToString();
+                // Бинарная запись 30 float напрямую в Shared Memory (0..119 байт)
+                _stateOut[0] = stateCode;
+                _stateOut[1] = hp;
+                _stateOut[2] = maxHp;
+                _stateOut[3] = xp;
+                _stateOut[4] = tgtXp;
+                _stateOut[5] = px;
+                _stateOut[6] = py;
+                _stateOut[7] = hasGem;
+                _stateOut[8] = gemDx;
+                _stateOut[9] = gemDy;
+                _stateOut[10] = e1x;
+                _stateOut[11] = e1y;
+                _stateOut[12] = e2x;
+                _stateOut[13] = e2y;
+                _stateOut[14] = e3x;
+                _stateOut[15] = e3y;
+                _stateOut[16] = enemyCount;
+                _stateOut[17] = lowestEnemyX;
+                _stateOut[18] = lowestEnemyY;
+                _stateOut[19] = pickupCount;
+                _stateOut[20] = p1x;
+                _stateOut[21] = p1y;
+                _stateOut[22] = p2x;
+                _stateOut[23] = p2y;
+                _stateOut[24] = p3x;
+                _stateOut[25] = p3y;
+                _stateOut[26] = p4x;
+                _stateOut[27] = p4y;
+                _stateOut[28] = bestAimVx;
+                _stateOut[29] = bestAimVy;
 
-                byte[] bytes = Encoding.UTF8.GetBytes(payload);
-                byte[] padded = (byte[])Array.CreateInstance(typeof(byte), 512);
-                Array.Copy(bytes, padded, Math.Min(bytes.Length, 511));
-                Marshal.Copy(padded, 0, _pBuf, 512);
+                Marshal.Copy(_stateOut, 0, _pBuf, 30);
             }
             catch { }
         }
