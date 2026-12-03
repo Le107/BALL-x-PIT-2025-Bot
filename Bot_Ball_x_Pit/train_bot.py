@@ -17,8 +17,8 @@ pydirectinput.FAILSAFE = False
 def compute_smart_autopilot_action(obs_vec: np.ndarray):
     """
     Возвращает кортеж (move_action, aim_cell):
-    1. Движение: уклонение от стрел, лазеров, атак боссов и врагов + сбор нижних самоцветов (7, 9 и 11 колонок).
-    2. Прицеливание: лучший квадрат сетки (0..109) с учётом рикошетов через самого нижнего врага!
+    1. Движение: многофакторное уклонение с оценкой безопасных направлений (коридоров) + сбор самоцветов.
+    2. Прицеливание: лучший квадрат сетки (0..109) с учётом рикошетов.
     """
     latest = obs_vec[-21:]
     px_norm = float(latest.item(2))
@@ -27,61 +27,98 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray):
     gem_dir_x = float(latest.item(5))
     gem_dir_y = float(latest.item(6))
 
-    # 1. Вектор притяжения к безопасному нижнему самоцвету
-    vx, vy = 0.0, 0.0
+    # Собираем список всех активных угроз (снаряды и ближайшие враги)
+    threats = []
+    # Снаряды / зоны (высокий радиус реакции и вес)
+    for idx_x, idx_y, radius, weight in ((16, 17, 0.24, 8.0), (18, 19, 0.22, 6.5)):
+        tx, ty = float(latest.item(idx_x)), float(latest.item(idx_y))
+        dist = math.hypot(tx, ty)
+        if 0.001 < dist < radius:
+            threats.append((tx, ty, dist, radius, weight, True))
+
+    # Враги (средний приоритет)
+    for idx_x, idx_y, radius, weight in ((8, 9, 0.45, 4.5), (10, 11, 0.40, 3.0), (12, 13, 0.35, 2.0)):
+        ex, ey = float(latest.item(idx_x)), float(latest.item(idx_y))
+        dist = math.hypot(ex, ey)
+        if 0.001 < dist < radius:
+            threats.append((ex, ey, dist, radius, weight, False))
+
+    in_danger = any(t[5] for t in threats)  # Есть ли рядом снаряд
+
+    # 1. Базовый вектор цели (самоцвет или возврат в безопасную нижнюю зону)
+    goal_vx, goal_vy = 0.0, 0.0
     if has_gem:
         gem_world_y_norm = py_norm + (gem_dir_y * float(latest.item(7)))
-        urgency_mult = 2.2 if gem_world_y_norm < -0.65 else 1.1
-        vx += gem_dir_x * urgency_mult
-        vy += gem_dir_y * urgency_mult
+        urgency_mult = 2.0 if gem_world_y_norm < -0.65 else 1.0
+        goal_vx = gem_dir_x * urgency_mult
+        goal_vy = gem_dir_y * urgency_mult
     else:
-        vx += (0.0 - px_norm) * 0.7
-        vy += (-0.82 - py_norm) * 0.7
+        goal_vx = (0.0 - px_norm) * 0.7
+        goal_vy = (-0.82 - py_norm) * 0.7
 
-    # 2. Отталкивание от 3 ближайших врагов
-    for idx_x, idx_y, weight in ((8, 9, 4.5), (10, 11, 2.8), (12, 13, 1.8)):
-        ex = float(latest.item(idx_x))
-        ey = float(latest.item(idx_y))
-        dist = math.hypot(ex, ey)
-        if 0.001 < dist < 0.50:
-            urgency = ((0.50 - dist) / 0.50) ** 1.3
-            push = urgency * weight
-            vx -= (ex / dist) * push
-            vy -= (ey / dist) * push
-            
-    # 3. Высший приоритет: уклонение от стрел, лазеров, руки скелета, ледяных щитов и артиллерии грибов
-    for idx_x, idx_y, weight in ((16, 17, 6.0), (18, 19, 4.0)):
-        px_th = float(latest.item(idx_x))
-        py_th = float(latest.item(idx_y))
-        dist = math.hypot(px_th, py_th)
-        if 0.001 < dist < 0.07:
-            urgency = ((0.07 - dist) / 0.07) ** 1.2
-            push = urgency * weight
-            vx -= (px_th / dist) * push
-            vy -= (py_th / dist) * push
-            
-    # 4. Защита от упирания в края арены (с учётом расширения до 11 колонок)
-    if px_norm < -0.96 and vx < 0: vx = 0.0
-    if px_norm > 0.96 and vx > 0: vx = 0.0
-    if py_norm > 0.15 and vy > 0: vy = -0.5
+    # Если рядом снаряд — снижаем жадность к самоцветам, чтобы не лезть под пули
+    if in_danger:
+        goal_vx *= 0.25
+        goal_vy *= 0.25
 
-    move_act = 0
-    if math.hypot(vx, vy) >= 0.25:
-        angle = math.degrees(math.atan2(vy, vx))
-        if -22.5 <= angle < 22.5: move_act = 2
-        elif 22.5 <= angle < 67.5: move_act = 6
-        elif 67.5 <= angle < 112.5: move_act = 3
-        elif 112.5 <= angle < 157.5: move_act = 5
-        elif angle >= 157.5 or angle < -157.5: move_act = 1
-        elif -157.5 <= angle < -112.5: move_act = 7
-        elif -112.5 <= angle < -67.5: move_act = 4
-        else: move_act = 8
+    # 2. Оценка 8 возможных направлений движения (и стояния на месте)
+    # Выбираем направление с минимальным риском столкновения и максимальной пользой
+    directions = [
+        (0, 0.0, 0.0),      # Стоять
+        (1, -1.0, 0.0),     # Влево
+        (2, 1.0, 0.0),      # Вправо
+        (3, 0.0, 1.0),      # Вверх
+        (4, 0.0, -1.0),     # Вниз
+        (5, -0.707, 0.707), # Влево-вверх
+        (6, 0.707, 0.707),  # Вправо-вверх
+        (7, -0.707, -0.707),# Влево-вниз
+        (8, 0.707, -0.707)  # Вправо-вниз
+    ]
 
-    # 5. Восстанавливаем оптимальный квадрат сетки (0..109) из нормализованного сигнала
+    best_move = 0
+    best_score = -1e9
+    step_sim = 0.08  # Прогноз смещения героя на ближайший тик
+
+    for move_id, dx, dy in directions:
+        next_x = px_norm + dx * step_sim
+        next_y = py_norm + dy * step_sim
+
+        # Жёсткий штраф за выход за пределы арены
+        if next_x < -0.96 or next_x > 0.96 or next_y > 0.15 or next_y < -0.98:
+            continue
+
+        # Полезность от движения к цели (самоцвету / центру)
+        score = (dx * goal_vx + dy * goal_vy) * 1.5
+
+        # Штраф за приближение к любой угрозе в новой точке
+        for tx, ty, cur_dist, radius, weight, is_proj in threats:
+            # Вектор от новой позиции героя к угрозе
+            new_tx = tx - dx * step_sim
+            new_ty = ty - dy * step_sim
+            new_dist = math.hypot(new_tx, new_ty)
+
+            if new_dist < radius:
+                # Квадратичный рост опасности при сближении
+                danger = ((radius - new_dist) / radius) ** 2
+                score -= danger * weight * 10.0
+
+                # Дополнительный штраф, если шаг ведёт навстречу снаряду
+                if is_proj and new_dist < cur_dist:
+                    score -= weight * 3.0
+
+        # Небольшой бонус за сохранение позиции, если угроз вообще нет и цель рядом
+        if move_id == 0 and not threats:
+            score += 0.2
+
+        if score > best_score:
+            best_score = score
+            best_move = move_id
+
+    # 3. Восстанавливаем оптимальный квадрат сетки (0..109) из нормализованного сигнала
     best_aim_cell = int(round(float(latest.item(20)) * 54.5 + 54.5))
     best_aim_cell = max(0, min(109, best_aim_cell))
 
-    return (move_act, best_aim_cell)
+    return (best_move, best_aim_cell)
 
 
 class CyclicGuidanceCallback(BaseCallback):

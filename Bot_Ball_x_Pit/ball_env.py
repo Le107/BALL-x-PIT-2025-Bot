@@ -352,19 +352,20 @@ class BallXPitEnv(gym.Env):
         truncated = False
 
         if state_code == 2:
-            # Даём плагину 0.8 сек нажать "Продолжить задание" (BtnEndless), если это экран победы
+            # Даём плагину ~3.0 сек, чтобы пройти цепочку: "Хорошо" -> "Награда урожая" -> "Продолжить задание"
             if not self.human_mode:
-                self._send_to_plugin(active=True, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=99)
-                time.sleep(0.8)
-                recheck_raw = self._read_raw_from_plugin()
-                if int(recheck_raw.item(0)) != 2:
-                    reward += 15.0  # Бонус за победу над боссом и выход в бесконечный режим
-                    self.last_hp = float(recheck_raw.item(1))
-                    self.last_xp = float(recheck_raw.item(3))
-                    self.last_enemy_count = int(recheck_raw.item(16))
-                    self.last_pickup_count = int(recheck_raw.item(19))
-                    self.last_gem_dist = None
-                    return self._normalize_obs(recheck_raw), reward, False, False, info
+                for step_idx in range(10):
+                    self._send_to_plugin(active=True, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=90 + step_idx)
+                    time.sleep(0.3)
+                    recheck_raw = self._read_raw_from_plugin()
+                    if int(recheck_raw.item(0)) != 2:
+                        reward += 15.0  # Бонус за победу над боссом и выход в бесконечный режим
+                        self.last_hp = float(recheck_raw.item(1))
+                        self.last_xp = float(recheck_raw.item(3))
+                        self.last_enemy_count = int(recheck_raw.item(16))
+                        self.last_pickup_count = int(recheck_raw.item(19))
+                        self.last_gem_dist = None
+                        return self._normalize_obs(recheck_raw), reward, False, False, info
 
             self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
             time_survival_bonus = min(self.survival_steps * 0.03, 30.0)
@@ -420,9 +421,10 @@ class BallXPitEnv(gym.Env):
                 if nearest_enemy_dist < 1.2:
                     reward -= 0.35
 
-                nearest_proj_dist = math.hypot(p1_dx, p1_dy)
-                if nearest_proj_dist < 1.3:
-                    reward -= 0.45
+                # Штраф за нахождение в опасной близости от вражеских стрел/угроз (в пределах кружка героя ~1.4 юнита)
+                nearest_proj_dist = math.hypot(float(raw.item(20)), float(raw.item(21)))
+                if nearest_proj_dist < 1.4:
+                    reward -= 0.45 * ((1.4 - nearest_proj_dist) / 1.4)
 
                 if cur_hp < self.last_hp:
                     reward -= 2.0
