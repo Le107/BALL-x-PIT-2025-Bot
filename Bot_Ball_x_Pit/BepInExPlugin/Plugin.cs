@@ -7,21 +7,21 @@ using BepInEx;
 using BepInEx.Unity.IL2CPP;
 using Il2CppInterop.Runtime.Injection;
 using UnityEngine;
+using UnityEngine.EventSystems;
 
 namespace BallXPitBotPlugin
 {
-    [BepInPlugin("com.user.ballxpit.bot", "BallXPit RL Bot Bridge", "1.0.0")]
+    [BepInPlugin("com.user.ballxpit.botbridge", "BallXPit RL Bot Bridge", "1.0.0")]
     public class Plugin : BasePlugin
     {
         public override void Load()
         {
-            Log.LogInfo("Загрузка плагина BallXPit RL Bot Bridge (Enemies + Safe Gems)...");
+            Log.LogInfo("Загрузка плагина BallXPit RL Bot Bridge...");
             ClassInjector.RegisterTypeInIl2Cpp<BotBridgeBehaviour>();
-            
-            var go = new GameObject("BallXPitBotBridge");
-            GameObject.DontDestroyOnLoad(go);
+            var go = new GameObject("BallXPitBotBridgeObj");
+            UnityEngine.Object.DontDestroyOnLoad(go);
+            go.hideFlags = HideFlags.HideAndDontSave;
             go.AddComponent<BotBridgeBehaviour>();
-            
             Log.LogInfo("Плагин успешно запущен! Общая память: BallXPitBotMem");
         }
     }
@@ -51,9 +51,12 @@ namespace BallXPitBotPlugin
         private float _targetTimeScale = 1.0f;
         private int _uiBtnIndex = -1;
         private int _ballPickCursor = 0;
-		private float _arenaHalfWidth = 4.50f;
+        private float _arenaHalfWidth = 4.50f;
         private string _lastCmdTimestamp = "";
         private float _lastCmdTime = 0f;
+        private float _nextAutoUiTime = 0f;
+
+        private static readonly BepInEx.Logging.ManualLogSource _scanLog = BepInEx.Logging.Logger.CreateLogSource("BotScan");
 
         public void Start()
         {
@@ -66,10 +69,90 @@ namespace BallXPitBotPlugin
 
         public void Update()
         {
+            ScanAllButtonsOnF10();
+            ScanCombatObjectsOnF9();
             if (_pBuf == IntPtr.Zero) return;
             ReadCommandFromMemory();
             ApplyControl();
             WriteStateToMemory();
+        }
+
+        private void ScanAllButtonsOnF10()
+        {
+            try
+            {
+                if (Input.GetKeyDown(KeyCode.F10))
+                {
+                    _scanLog.LogInfo("================ [F10] СКАН ВСЕХ КНОПОК НА ЭКРАНЕ ================");
+                    _scanLog.LogInfo($"GameState={(GameMgr.I != null ? GameMgr.I.CurState.ToString() : "null")} | TimeScale={Time.timeScale:F2} | LevelUpUI={(LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy)}");
+
+                    var coolBtns = UnityEngine.Object.FindObjectsOfType<CoolButton>();
+                    foreach (var b in coolBtns)
+                    {
+                        if (b != null && b.gameObject.activeInHierarchy)
+                        {
+                            string p1 = (b.transform.parent != null) ? b.transform.parent.name : "root";
+                            string p2 = (b.transform.parent != null && b.transform.parent.parent != null) ? b.transform.parent.parent.name + "/" : "";
+                            _scanLog.LogInfo($"  [CoolButton] {p2}{p1} -> {b.gameObject.name} | interact={b.IsInteractable()}");
+                        }
+                    }
+
+                    var selectables = UnityEngine.Object.FindObjectsOfType<UnityEngine.UI.Selectable>();
+                    foreach (var s in selectables)
+                    {
+                        if (s != null && s.gameObject.activeInHierarchy)
+                        {
+                            string p1 = (s.transform.parent != null) ? s.transform.parent.name : "root";
+                            _scanLog.LogInfo($"  [Selectable] {p1} -> {s.gameObject.name} ({s.GetIl2CppType().Name}) | interact={s.interactable}");
+                        }
+                    }
+                    _scanLog.LogInfo("==================================================================");
+                }
+            }
+            catch (Exception ex)
+            {
+                _scanLog.LogError($"[F10 ERR] {ex.Message}");
+            }
+        }
+
+        private void ScanCombatObjectsOnF9()
+        {
+            try
+            {
+                if (Input.GetKeyDown(KeyCode.F9))
+                {
+                    _scanLog.LogInfo("================ [F9] СКАН ОПАСНОСТЕЙ И СНАРЯДОВ НА АРЕНЕ ================");
+                    if (Player.I != null)
+                        _scanLog.LogInfo($"Player pos: ({Player.I.transform.position.x:F2}, {Player.I.transform.position.y:F2})");
+
+                    var allTransforms = UnityEngine.Object.FindObjectsOfType<Transform>();
+                    foreach (var tr in allTransforms)
+                    {
+                        if (tr == null || !tr.gameObject.activeInHierarchy) continue;
+                        Vector3 p = tr.position;
+                        if (Mathf.Abs(p.x) > 8.5f || p.y < -11.0f || p.y > 12.0f) continue;
+
+                        string n = tr.gameObject.name;
+                        string nl = n.ToLower();
+                        bool nearPlayer = Player.I != null && Vector2.Distance(
+                            new Vector2(p.x, p.y),
+                            new Vector2(Player.I.transform.position.x, Player.I.transform.position.y)) < 6.0f;
+
+                        if (nearPlayer || nl.Contains("yeti") || nl.Contains("queen") || nl.Contains("ice") ||
+                            nl.Contains("proj") || nl.Contains("warn") || nl.Contains("zone") || nl.Contains("wave") ||
+                            nl.Contains("bullet") || nl.Contains("spike") || nl.Contains("hazard") || nl.Contains("attack"))
+                        {
+                            string pName = (tr.parent != null) ? tr.parent.name + "/" : "";
+                            _scanLog.LogInfo($"  [Obj] {pName}{n} | pos=({p.x:F2}, {p.y:F2}) | scale=({tr.localScale.x:F1}, {tr.localScale.y:F1})");
+                        }
+                    }
+                    _scanLog.LogInfo("============================================================================");
+                }
+            }
+            catch (Exception ex)
+            {
+                _scanLog.LogError($"[F9 ERR] {ex.Message}");
+            }
         }
 
         private void ReadCommandFromMemory()
@@ -79,7 +162,7 @@ namespace BallXPitBotPlugin
                 byte[] buf = (byte[])Array.CreateInstance(typeof(byte), 512);
                 Marshal.Copy(IntPtr.Add(_pBuf, 512), buf, 0, 512);
                 string msg = Encoding.UTF8.GetString(buf).TrimEnd('\0');
-                
+
                 if (!string.IsNullOrEmpty(msg))
                 {
                     string[] parts = msg.Split('|');
@@ -103,7 +186,7 @@ namespace BallXPitBotPlugin
             }
             catch { }
 
-            if (Time.unscaledTime - _lastCmdTime > 1.0f)
+            if (Time.unscaledTime - _lastCmdTime > 3.0f)
             {
                 _botActive = false;
                 _targetTimeScale = 1.0f;
@@ -113,25 +196,68 @@ namespace BallXPitBotPlugin
 
         private void ApplyControl()
         {
-            if (Player.I != null)
+            try
             {
-                if (_botActive)
+                if (Player.I != null)
                 {
-                    Player.I.IsOverridingInput = true;
-                    Player.I.InputXOverride = _cmdMoveX;
-                    Player.I.InputYOverride = _cmdMoveY;
-                }
-                else
-                {
-                    Player.I.IsOverridingInput = false;
+                    if (_botActive)
+                    {
+                        Player.I.IsOverridingInput = true;
+                        Player.I.InputXOverride = _cmdMoveX;
+                        Player.I.InputYOverride = _cmdMoveY;
+                    }
+                    else
+                    {
+                        Player.I.IsOverridingInput = false;
+                    }
                 }
             }
+            catch { }
 
-            if (_botActive && _uiBtnIndex >= 0)
+            if (!_botActive)
             {
-                int idxToClick = _uiBtnIndex;
-                _uiBtnIndex = -1;
-                ClickCoolButtonInMemory(idxToClick);
+                return;
+            }
+
+            try
+            {
+                if (Time.unscaledTime >= _nextAutoUiTime)
+                {
+                    bool isNotFighting = (GameMgr.I != null && GameMgr.I.CurState != GameState.kPlaying);
+                    bool hasOpenMenu = isNotFighting ||
+                                       (_uiBtnIndex >= 0) ||
+                                       (Time.timeScale <= 0.05f) ||
+                                       (LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy) ||
+                                       (GameOverUI.I != null && GameOverUI.I.gameObject.activeInHierarchy);
+
+                    if (hasOpenMenu)
+                    {
+                        int idxToClick = (_uiBtnIndex >= 0) ? _uiBtnIndex : 0;
+                        _uiBtnIndex = -1;
+                        _nextAutoUiTime = Time.unscaledTime + 0.35f;
+                        ClickCoolButtonInMemory(idxToClick);
+                    }
+                    else
+                    {
+                        _uiBtnIndex = -1;
+                        _nextAutoUiTime = Time.unscaledTime + 0.50f;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void SimulatePointerClick(GameObject target)
+        {
+            if (target == null) return;
+            var ev = EventSystem.current;
+            if (ev != null)
+            {
+                var ped = new PointerEventData(ev);
+                ped.button = PointerEventData.InputButton.Left;
+                ExecuteEvents.Execute(target, ped, ExecuteEvents.pointerDownHandler);
+                ExecuteEvents.Execute(target, ped, ExecuteEvents.pointerUpHandler);
+                ExecuteEvents.Execute(target, ped, ExecuteEvents.pointerClickHandler);
             }
         }
 
@@ -139,95 +265,260 @@ namespace BallXPitBotPlugin
         {
             try
             {
-                var allButtons = UnityEngine.Object.FindObjectsOfType<CoolButton>();
-                var activeButtons = new List<CoolButton>();
+                bool luiActive = (LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy);
+                var coolBtns = UnityEngine.Object.FindObjectsOfType<CoolButton>();
 
-                foreach (var btn in allButtons)
+                // 0. Диалоговые окна ("Башня некроманта" при GameState=kRevive и др.) -> жмём верхнюю кнопку ("Да")
+                CoolButton btnNo = null;
+                CoolButton btnOk = null;
+                var reviveBtns = new List<CoolButton>();
+
+                foreach (var b in coolBtns)
                 {
-                    if (btn == null || !btn.gameObject.activeInHierarchy || !btn.IsInteractable())
+                    if (b == null || !b.gameObject.activeInHierarchy || !b.IsInteractable())
                         continue;
 
-                    // Запрещаем нажимать любые кнопки в правом верхнем углу экрана (кнопки скорости)
-                    Vector3 screenPos = btn.transform.position;
-                    if (screenPos.x > Screen.width * 0.72f && screenPos.y > Screen.height * 0.85f)
-                        continue;
+                    string pName = (b.transform.parent != null) ? b.transform.parent.name : "";
+                    string gpName = (b.transform.parent != null && b.transform.parent.parent != null) ? b.transform.parent.parent.name : "";
 
-                    string nameLower = btn.gameObject.name.ToLower();
-                    if (nameLower.Contains("pause") || nameLower.Contains("settings") || 
-                        nameLower.Contains("options") || nameLower.Contains("autofire") ||
-                        nameLower.Contains("cheats") || nameLower.Contains("shoot") ||
-                        nameLower.Contains("detail") || nameLower.Contains("info") || 
-                        nameLower.Contains("more") || nameLower.Contains("quit") || 
-                        nameLower.Contains("base") || nameLower.Contains("menu") ||
-                        nameLower.Contains("encyclopedia") || nameLower.Contains("speed") ||
-                        nameLower.Contains("fast") || nameLower.Contains("time"))
-                        continue;
-
-                    activeButtons.Add(btn);
+                    if (b.gameObject.name == "BtnNo") btnNo = b;
+                    else if (b.gameObject.name == "BtnOk") btnOk = b;
+                    else if (gpName == "RowPreview" && pName == "RowBtns")
+                        reviveBtns.Add(b);
                 }
 
-                if (activeButtons.Count > 0)
+                if (reviveBtns.Count > 0)
                 {
-                    CoolButton targetBtn = null;
+                    // Сортируем по вертикали (Y по убыванию): самая верхняя кнопка в списке — это "Да"
+                    reviveBtns.Sort((a, b) => b.transform.position.y.CompareTo(a.transform.position.y));
+                    var btnYes = (CoolButton)reviveBtns.ToArray().GetValue(0)!;
+                    SimulatePointerClick(btnYes.gameObject);
+                    btnYes.OnClicked?.Invoke();
+                    return;
+                }
 
-                    // Приоритет 1: Развитие
-                    foreach (var btn in activeButtons)
-                    {
-                        string n = btn.gameObject.name.ToLower();
-                        if (n.Contains("evolv") || n.Contains("evolut")) { targetBtn = btn; break; }
-                    }
+                if (btnNo != null && btnOk != null)
+                {
+                    SimulatePointerClick(btnOk.gameObject);
+                    btnOk.OnClicked?.Invoke();
+                    return;
+                }
 
-                    // Приоритет 2: Слияние
-                    if (targetBtn == null)
+                // 1. Прямая работа с LevelUpUI
+                if (luiActive)
+                {
+                    var lui = LevelUpUI.I;
+
+                    // 1.1. Окно Р/С/Р (Развитие -> Слияние -> Расщепление)
+                    if (lui.PanelFuser != null && lui.PanelFuser.gameObject.activeInHierarchy)
                     {
-                        foreach (var btn in activeButtons)
+                        if (lui.BtnFuserEvolution != null && lui.BtnFuserEvolution.gameObject.activeInHierarchy && lui.BtnFuserEvolution.IsAvailable)
                         {
-                            string n = btn.gameObject.name.ToLower();
-                            if (n.Contains("fuse") || n.Contains("fusion") || n.Contains("combin") || n.Contains("merge")) { targetBtn = btn; break; }
+                            lui.BtnFuserEvolution.OnClicked();
+                            return;
+                        }
+                        if (lui.BtnFuserCombo != null && lui.BtnFuserCombo.gameObject.activeInHierarchy && lui.BtnFuserCombo.IsAvailable)
+                        {
+                            lui.BtnFuserCombo.OnClicked();
+                            return;
+                        }
+                        if (lui.BtnFuserFreeUpgrades != null && lui.BtnFuserFreeUpgrades.gameObject.activeInHierarchy && lui.BtnFuserFreeUpgrades.IsAvailable)
+                        {
+                            lui.BtnFuserFreeUpgrades.OnClicked();
+                            return;
                         }
                     }
 
-                    // Приоритет 3: Расщепление
-                    if (targetBtn == null)
+                    // 1.2. Экран слияния шаров
+                    if (lui.ComboSelectItems != null)
                     {
-                        foreach (var btn in activeButtons)
-                        {
-                            string n = btn.gameObject.name.ToLower();
-                            if (n.Contains("split") || n.Contains("fission") || n.Contains("divid")) { targetBtn = btn; break; }
-                        }
-                    }
+                        var validComboItems = new List<ComboSelectItem>();
+                        int selectedCount = 0;
 
-                    // Приоритет 4: Подтверждение / Продолжить / Повторить
-                    if (targetBtn == null)
-                    {
-                        foreach (var btn in activeButtons)
+                        foreach (var item in lui.ComboSelectItems)
                         {
-                            string n = btn.gameObject.name.ToLower();
-                            if (n.Contains("retry") || n.Contains("restart") || n.Contains("again") || n.Contains("repeat") ||
-                                n.Contains("continue") || n.Contains("proceed") || n.Contains("confirm") || n.Contains("ok"))
+                            if (item != null && item.gameObject.activeInHierarchy && item.Btn != null && item.Btn.IsInteractable())
                             {
-                                targetBtn = btn;
+                                validComboItems.Add(item);
+                                if (item.IsSelected) selectedCount++;
+                            }
+                        }
+
+                        if (validComboItems.Count >= 2)
+                        {
+                            if (selectedCount < 2)
+                            {
+                                foreach (var item in validComboItems)
+                                {
+                                    if (!item.IsSelected)
+                                    {
+                                        item.OnClicked();
+                                        return;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                foreach (var b in coolBtns)
+                                {
+                                    if (b != null && b.gameObject.activeInHierarchy && b.IsInteractable() && b.transform.parent != null)
+                                    {
+                                        string pName = b.transform.parent.name;
+                                        string gpName = (b.transform.parent.parent != null) ? b.transform.parent.parent.name : "";
+
+                                        if (gpName == "WrapperContents" && pName == "RowBtns" && b.gameObject.name == "BtnContinue")
+                                        {
+                                            SimulatePointerClick(b.gameObject);
+                                            b.OnClicked?.Invoke();
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 1.3. Экран Развития (Evolution)
+                    if (lui.EvoSelectBtns != null)
+                    {
+                        foreach (var evoBtn in lui.EvoSelectBtns)
+                        {
+                            if (evoBtn != null && evoBtn.gameObject.activeInHierarchy)
+                            {
+                                SimulatePointerClick(evoBtn.gameObject);
+                                lui.SelectEvo(evoBtn);
                                 break;
                             }
                         }
                     }
 
-                    // Приоритет 5: Перебор шаров или карточек улучшений
-                    if (targetBtn == null)
+                    if (lui.BtnTouchSelectEvo != null && lui.BtnTouchSelectEvo.gameObject.activeInHierarchy && lui.BtnTouchSelectEvo.IsInteractable())
                     {
-                        int safeIdx = (_ballPickCursor + index) % activeButtons.Count;
-                        _ballPickCursor++;
-                        targetBtn = (CoolButton)activeButtons.ToArray().GetValue(safeIdx)!;
+                        SimulatePointerClick(lui.BtnTouchSelectEvo.gameObject);
+                        lui.BtnTouchSelectEvo.OnClicked?.Invoke();
+                        lui.OnEvoVoteClicked();
+                        return;
                     }
 
-                    if (targetBtn != null)
+                    // 1.4. Кнопки "Отлично!" (WrapperContents/RowBtns -> BtnContinue) и "Продолжить" (WrapperStats/RowBtns -> BtnStatsContinue)
+                    foreach (var b in coolBtns)
                     {
-                        targetBtn.OnClicked?.Invoke();
-                        var evSystem = UnityEngine.EventSystems.EventSystem.current;
-                        if (evSystem != null)
+                        if (b != null && b.gameObject.activeInHierarchy && b.IsInteractable() && b.transform.parent != null)
                         {
-                            targetBtn.OnSubmit(new UnityEngine.EventSystems.BaseEventData(evSystem));
+                            string pName = b.transform.parent.name;
+                            string gpName = (b.transform.parent.parent != null) ? b.transform.parent.parent.name : "";
+
+                            bool isAwesomeBtn = (gpName == "WrapperContents" && pName == "RowBtns" && b.gameObject.name == "BtnContinue");
+                            bool isStatsContinueBtn = (gpName == "WrapperStats" && pName == "RowBtns" && b.gameObject.name == "BtnStatsContinue");
+
+                            if (isAwesomeBtn || isStatsContinueBtn)
+                            {
+                                SimulatePointerClick(b.gameObject);
+                                b.OnClicked?.Invoke();
+                                return;
+                            }
                         }
+                    }
+
+                    // 1.5. Выбор карточки улучшений (UpgradeList -> LevelUpBtn)
+                    var cards = new List<CoolButton>();
+                    foreach (var b in coolBtns)
+                    {
+                        if (b != null && b.gameObject.activeInHierarchy && b.IsInteractable() &&
+                            b.transform.parent != null && b.transform.parent.name == "UpgradeList" &&
+                            b.gameObject.name.StartsWith("LevelUpBtn"))
+                        {
+                            cards.Add(b);
+                        }
+                    }
+
+                    if (cards.Count > 0)
+                    {
+                        cards.Sort((a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
+
+                        int cIdx = (_ballPickCursor + index) % cards.Count;
+                        _ballPickCursor++;
+                        var chosenCard = (CoolButton)cards.ToArray().GetValue(cIdx)!;
+
+                        SimulatePointerClick(chosenCard.gameObject);
+                        return;
+                    }
+
+                    // 1.6. Резервное закрытие окна "Новый уровень!" (CharInfoPanel / BasicInfoPanel)
+                    if (lui.PanelFuser == null || !lui.PanelFuser.gameObject.activeInHierarchy)
+                    {
+                        lui.OnContinueClicked();
+                        return;
+                    }
+                }
+
+                // 2. Экран победы / конца игры (kGameOver)
+                CoolButton btnGood = null;
+                CoolButton btnHarvest = null;
+                CoolButton btnEndless = null;
+                CoolButton btnRestart = null;
+
+                foreach (var b in coolBtns)
+                {
+                    if (b == null || !b.gameObject.activeInHierarchy || !b.IsInteractable())
+                        continue;
+
+                    string pName = (b.transform.parent != null) ? b.transform.parent.name : "";
+                    string gpName = (b.transform.parent != null && b.transform.parent.parent != null) ? b.transform.parent.parent.name : "";
+
+                    if (gpName == "Backing" && pName == "RowBtns" && b.gameObject.name == "BtnContinue")
+                    {
+                        btnGood = b;
+                    }
+                    else if (gpName == "WrapperHarvest" && pName == "HarvestOptions" && b.gameObject.name.StartsWith("HarvestUpgradeBtn"))
+                    {
+                        if (btnHarvest == null) btnHarvest = b;
+                    }
+                    else if (pName == "RowBtns")
+                    {
+                        if (b.gameObject.name == "BtnEndless") btnEndless = b;
+                        else if (b.gameObject.name == "BtnRestart") btnRestart = b;
+                    }
+                }
+
+                // 2.1. Сначала нажимаем "Хорошо" (Backing/RowBtns -> BtnContinue)
+                if (btnGood != null)
+                {
+                    SimulatePointerClick(btnGood.gameObject);
+                    btnGood.OnClicked?.Invoke();
+                    return;
+                }
+
+                // 2.2. Если появилось окно наград (WrapperHarvest/HarvestOptions -> HarvestUpgradeBtn)
+                if (btnHarvest != null)
+                {
+                    SimulatePointerClick(btnHarvest.gameObject);
+                    btnHarvest.OnClicked?.Invoke();
+                    return;
+                }
+
+                // 2.3. Затем нажимаем "Продолжить задание" (BtnEndless), если это победа
+                if (btnEndless != null)
+                {
+                    SimulatePointerClick(btnEndless.gameObject);
+                    btnEndless.OnClicked?.Invoke();
+                    return;
+                }
+
+                // 2.4. Иначе жмём "Повторить" (BtnRestart) при поражении
+                if (btnRestart != null)
+                {
+                    SimulatePointerClick(btnRestart.gameObject);
+                    btnRestart.OnClicked?.Invoke();
+                    return;
+                }
+
+                if (GameOverUI.I != null && GameOverUI.I.gameObject.activeInHierarchy)
+                {
+                    if (GameOverUI.I.BtnRestart != null && GameOverUI.I.BtnRestart.gameObject.activeInHierarchy && GameOverUI.I.BtnRestart.IsInteractable())
+                    {
+                        GameOverUI.I.OnRestartClicked();
+                        return;
                     }
                 }
             }
@@ -238,12 +529,13 @@ namespace BallXPitBotPlugin
         {
             try
             {
-                int stateCode = 3; // По умолчанию 3 (База / Вне боя — полная пауза бота)
+                int stateCode = 3;
                 if (GameMgr.I != null)
                 {
                     var st = GameMgr.I.CurState;
-                    if (st == GameState.kPlaying) stateCode = 0;
-                    else if (st == GameState.kGameOver) stateCode = 2;
+                    bool isLevelUpOpen = (LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy);
+                    if (st == GameState.kGameOver) stateCode = 2;
+                    else if (st == GameState.kPlaying && Time.timeScale > 0.05f && !isLevelUpOpen) stateCode = 0;
                     else stateCode = 1;
                 }
 
@@ -293,7 +585,7 @@ namespace BallXPitBotPlugin
                 if (enemyPositions.Count > 1) { var e = (Vector2)enemyPositions.ToArray().GetValue(1)!; e2x = e.x - px; e2y = e.y - py; }
                 if (enemyPositions.Count > 2) { var e = (Vector2)enemyPositions.ToArray().GetValue(2)!; e3x = e.x - px; e3y = e.y - py; }
 
-                // 2. Собираем угрозы от стрел, лучей лазеров, ледяных щитов, руки скелета и красных зон артиллерии!
+                // 2. Собираем угрозы от стрел, ледяной змейки, щитов, лучей лазеров, красных зон босса, руки скелета и артиллерии
                 var projectileThreats = new List<Vector2>();
 
                 var arrows = UnityEngine.Object.FindObjectsOfType<ArrowObj>();
@@ -306,7 +598,7 @@ namespace BallXPitBotPlugin
                     }
                 }
 
-                // Ледяные щиты Королевы Йети (босс 2 уровня)
+                // Сегменты ледяной змейки Ледовой королевы (ShieldArrowObj(Clone))
                 var iceShields = UnityEngine.Object.FindObjectsOfType<GridPieceObjYetiQueenShield>();
                 foreach (var sh in iceShields)
                 {
@@ -317,7 +609,6 @@ namespace BallXPitBotPlugin
                     }
                 }
 
-                // Все активные кусочки сетки (GridPieceObj), среди которых рука скелета (Punch/Hand) и снаряды/зоны грибной пушки (ShroomCannon)
                 var gridPieces = UnityEngine.Object.FindObjectsOfType<GridPieceObj>();
                 foreach (var gpObj in gridPieces)
                 {
@@ -326,7 +617,7 @@ namespace BallXPitBotPlugin
 
                     string gName = gpObj.gameObject.name.ToLower();
                     if (gName.Contains("punch") || gName.Contains("hand") || gName.Contains("fist") ||
-                        gName.Contains("shroomcannon") || gName.Contains("cannon") || 
+                        gName.Contains("shroomcannon") || gName.Contains("cannon") ||
                         gName.Contains("warn") || gName.Contains("telegraph") || gName.Contains("zone"))
                     {
                         Vector3 gpPos = gpObj.transform.position;
@@ -345,12 +636,116 @@ namespace BallXPitBotPlugin
                         if (dir2D.sqrMagnitude > 0.001f)
                         {
                             dir2D.Normalize();
-                            float len = (lz.Length > 1f) ? lz.Length : 18f;
+                            float len = (lz.Length > 1f) ? lz.Length : 22f;
                             Vector2 toPlayer = new Vector2(px - start.x, py - start.y);
                             float proj = Mathf.Clamp(Vector2.Dot(toPlayer, dir2D), 0f, len);
                             Vector2 closestPointOnBeam = new Vector2(start.x, start.y) + dir2D * proj;
+
+                            // Если герой стоит почти ровно на красном луче — сдвигаем точку угрозы чуть вбок,
+                            // чтобы гарантированно вытолкнуть героя перпендикулярно с линии прицела
+                            Vector2 diff = closestPointOnBeam - new Vector2(px, py);
+                            if (diff.sqrMagnitude < 0.12f)
+                            {
+                                Vector2 perp = new Vector2(-dir2D.y, dir2D.x);
+                                float side = (px > 0f) ? 1f : -1f; // толкаем ближе к центру арены
+                                closestPointOnBeam += perp * (0.4f * side);
+                            }
+
                             projectileThreats.Add(closestPointOnBeam);
                         }
+                    }
+                }
+
+                // Красные прямоугольные зоны удара босса, лучи прицеливания (Laser Warning) и падающие враги
+                var allTransforms = UnityEngine.Object.FindObjectsOfType<Transform>();
+                foreach (var tr in allTransforms)
+                {
+                    if (tr == null || !tr.gameObject.activeInHierarchy)
+                        continue;
+
+                    string objName = tr.gameObject.name;
+
+                    if (objName.StartsWith("Danger area rect"))
+                    {
+                        Vector3 center3 = tr.position;
+                        Vector2 center = new Vector2(center3.x, center3.y);
+
+                        Vector3 r3 = tr.right;
+                        Vector2 dirRight = new Vector2(r3.x, r3.y);
+                        if (dirRight.sqrMagnitude < 0.001f) dirRight = Vector2.right;
+                        else dirRight.Normalize();
+
+                        Vector2 dirUp = new Vector2(-dirRight.y, dirRight.x);
+
+                        float halfLen = Mathf.Max(tr.localScale.x * 0.5f, 1.0f);
+                        float halfWidth = Mathf.Max(tr.localScale.y * 0.5f, 0.5f);
+
+                        Vector2 rel = new Vector2(px - center.x, py - center.y);
+                        float along = Vector2.Dot(rel, dirRight);
+                        float perp = Vector2.Dot(rel, dirUp);
+
+                        if (Mathf.Abs(along) <= halfLen + 1.35f && Mathf.Abs(perp) <= halfWidth + 1.35f)
+                        {
+                            float clampedAlong = Mathf.Clamp(along, -halfLen, halfLen);
+                            Vector2 closestOnAxis = center + dirRight * clampedAlong;
+
+                            if (Mathf.Abs(perp) < 0.25f)
+                            {
+                                float pushSide = (py > -4.0f) ? 1f : -1f;
+                                closestOnAxis += dirUp * (0.4f * pushSide);
+                            }
+
+                            projectileThreats.Add(closestOnAxis);
+                        }
+                    }
+                    else if (objName.StartsWith("Laser Warning"))
+                    {
+                        Transform quad = tr.Find("Quad");
+                        if (quad != null && quad.gameObject.activeInHierarchy)
+                        {
+                            Vector3 center3 = quad.position;
+                            Vector2 center = new Vector2(center3.x, center3.y);
+
+                            Vector3 r3 = quad.right;
+                            Vector2 dirRight = new Vector2(r3.x, r3.y);
+                            if (dirRight.sqrMagnitude < 0.001f) dirRight = Vector2.right;
+                            else dirRight.Normalize();
+
+                            Vector2 dirUp = new Vector2(-dirRight.y, dirRight.x);
+                            float halfLen = Mathf.Max(quad.localScale.x * 0.5f, 1.0f);
+
+                            Vector2 rel = new Vector2(px - center.x, py - center.y);
+                            float along = Vector2.Dot(rel, dirRight);
+                            float perp = Vector2.Dot(rel, dirUp);
+
+                            // Проверяем, что игрок находится в пределах длины луча и близко к нему (в радиусе 2.2 юнита)
+                            if (Mathf.Abs(along) <= halfLen + 0.5f && Mathf.Abs(perp) <= 2.2f)
+                            {
+                                float clampedAlong = Mathf.Clamp(along, -halfLen, halfLen);
+                                Vector2 closestOnBeam = center + dirRight * clampedAlong;
+
+                                // Если герой стоит почти прямо на красном луче — сдвигаем точку угрозы чуть в сторону,
+                                // чтобы гарантированно вытолкнуть героя перпендикулярно с линии прицела
+                                if (Mathf.Abs(perp) < 0.35f)
+                                {
+                                    // Толкаем в сторону центра арены, чтобы не вжать героя в стену
+                                    float testSide = (Vector2.Dot(new Vector2(-px, 0f), dirUp) >= 0f) ? -1f : 1f;
+                                    closestOnBeam += dirUp * (0.45f * testSide);
+                                }
+
+                                projectileThreats.Add(closestOnBeam);
+                            }
+                        }
+                    }
+                    else if (objName.StartsWith("EnemyFalling trail"))
+                    {
+                        Vector3 fp = tr.position;
+                        projectileThreats.Add(new Vector2(fp.x, fp.y));
+                    }
+                    else if (objName.StartsWith("BigVenomObj") || objName.StartsWith("VenomObj"))
+                    {
+                        Vector3 vp = tr.position;
+                        projectileThreats.Add(new Vector2(vp.x, vp.y));
                     }
                 }
 
@@ -389,7 +784,6 @@ namespace BallXPitBotPlugin
                         float dSq = (gp.x - ep.x) * (gp.x - ep.x) + (gp.y - ep.y) * (gp.y - ep.y);
                         if (dSq < minEnemyDistSq) minEnemyDistSq = dSq;
                     }
-                    // Учитываем также летящие рядом стрелы/лазеры, чтобы не бежать за кристаллом прямо под луч!
                     foreach (var pr in projectileThreats)
                     {
                         float dSq = (gp.x - pr.x) * (gp.x - pr.x) + (gp.y - pr.y) * (gp.y - pr.y);
@@ -420,7 +814,7 @@ namespace BallXPitBotPlugin
                 // Автоматически определяем текущую ширину арены (7, 9 или 11 колонок)
                 if (stateCode == 2 || stateCode == 3)
                 {
-                    _arenaHalfWidth = 4.50f; // Сброс на 7 колонок при поражении или выходе на базу
+                    _arenaHalfWidth = 4.50f;
                 }
                 else if (stateCode == 0)
                 {
@@ -434,17 +828,15 @@ namespace BallXPitBotPlugin
                         maxAbsX = Mathf.Abs(bestGemPos.x);
                     }
 
-                    if (maxAbsX > 5.85f) _arenaHalfWidth = 7.06f;      // 3-й этап (главный босс): 11 колонок
-                    else if (maxAbsX > 4.55f && _arenaHalfWidth < 5.78f) _arenaHalfWidth = 5.78f; // 2-й этап: 9 колонок
+                    if (maxAbsX > 5.85f) _arenaHalfWidth = 7.06f;
+                    else if (maxAbsX > 4.55f && _arenaHalfWidth < 5.78f) _arenaHalfWidth = 5.78f;
                 }
 
-                // Определяем диапазон доступных колонок на текущей стадии (из 11 возможных 0..10):
-                // 7 колонок -> col 2..8 | 9 колонок -> col 1..9 | 11 колонок -> col 0..10
                 int minCol = (_arenaHalfWidth > 6.5f) ? 0 : ((_arenaHalfWidth > 5.2f) ? 1 : 2);
                 int maxCol = 10 - minCol;
 
-                // 4. Прицеливание по сетке 11x10 (110 квадратов, индекс 0..109):
-                int bestAimCell = 60; // Центр сетки (ряд 5, колонка 5)
+                // 4. Прицеливание по сетке 11x10 (110 квадратов, индекс 0..109)
+                int bestAimCell = 60;
                 float bestAimScore = -9999f;
 
                 if (enemyPositions.Count > 0 && lowestEnemyY < 50f)
@@ -454,12 +846,11 @@ namespace BallXPitBotPlugin
 
                     for (int cell = 0; cell < 110; cell++)
                     {
-                        int col = cell % 11; // 0..10 (5 = центр)
+                        int col = cell % 11;
                         if (col < minCol || col > maxCol) continue;
 
-                        int row = cell / 11; // 0..9 (сверху вниз)
+                        int row = cell / 11;
 
-                        // Шаг одной колонки в мировых координатах = 1.2833f
                         float cellWorldX = (col - 5) * 1.2833f;
                         float cellWorldY = 8.8f - row * (16.8f / 9f);
 
@@ -527,7 +918,7 @@ namespace BallXPitBotPlugin
                     }
                 }
 
-                // Пишем 25 чисел в память (25-е число — индекс лучшего сектора прицеливания 0..109)
+                // Пишем 25 чисел в память
                 var sb = new StringBuilder();
                 sb.Append(stateCode).Append(';')
                   .Append(hp.ToString("F2", CultureInfo.InvariantCulture)).Append(';')
