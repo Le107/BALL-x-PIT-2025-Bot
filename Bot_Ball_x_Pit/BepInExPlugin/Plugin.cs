@@ -50,6 +50,7 @@ namespace BallXPitBotPlugin
         private int _uiBtnIndex = -1;
         private int _ballPickCursor = 0;
         private float _arenaHalfWidth = 4.50f;
+		private float _lowestEnemyY = 99f;
         private float _lastCmdTimestamp = -1f;
         private float _lastCmdTime = 0f;
         private float _nextAutoUiTime = 0f;
@@ -203,9 +204,27 @@ namespace BallXPitBotPlugin
                 {
                     if (_botActive)
                     {
+                        float safeMoveY = _cmdMoveY;
+                        float py = Player.I.transform.position.y;
+
+                        // Жёсткий потолок: если на арене есть враги (_lowestEnemyY < 50f),
+                        // не даём герою подниматься выше (_lowestEnemyY - 1.0f)
+                        if (_lowestEnemyY < 50f)
+                        {
+                            float maxAllowedY = Mathf.Max(_lowestEnemyY - 1.0f, -9.2f);
+                            if (py >= maxAllowedY && safeMoveY > 0f)
+                            {
+                                safeMoveY = 0f; // Блокируем движение вверх
+                            }
+                            if (py > maxAllowedY + 0.25f)
+                            {
+                                safeMoveY = -0.85f; // Принудительно отводим героя назад вниз
+                            }
+                        }
+
                         Player.I.IsOverridingInput = true;
                         Player.I.InputXOverride = _cmdMoveX;
-                        Player.I.InputYOverride = _cmdMoveY;
+                        Player.I.InputYOverride = safeMoveY;
                     }
                     else
                     {
@@ -560,18 +579,26 @@ namespace BallXPitBotPlugin
                 var enemies = UnityEngine.Object.FindObjectsOfType<EnemyMeshController>();
                 foreach (var en in enemies)
                 {
-                    if (en != null && en.gameObject.activeInHierarchy)
+                    if (en == null || !en.gameObject.activeInHierarchy)
+                        continue;
+
+                    // Игнорируем союзных миньонов (например, PA_Ally_02_GoldenBull(Clone))
+                    string enName = en.gameObject.name;
+                    string parentName = (en.transform.parent != null) ? en.transform.parent.name : "";
+                    if (enName.Contains("Ally") || parentName.Contains("Ally"))
+                        continue;
+
+                    Vector3 ep = en.transform.position;
+                    _enemyPositions.Add(new Vector2(ep.x, ep.y));
+                    if (ep.y < lowestEnemyY)
                     {
-                        Vector3 ep = en.transform.position;
-                        _enemyPositions.Add(new Vector2(ep.x, ep.y));
-                        if (ep.y < lowestEnemyY)
-                        {
-                            lowestEnemyY = ep.y;
-                            lowestEnemyX = ep.x;
-                        }
+                        lowestEnemyY = ep.y;
+                        lowestEnemyX = ep.x;
                     }
                 }
-
+				
+				_lowestEnemyY = lowestEnemyY;
+				
                 int enemyCount = _enemyPositions.Count;
                 _enemyPositions.Sort((a, b) =>
                 {
@@ -666,17 +693,23 @@ namespace BallXPitBotPlugin
                             continue;
 
                         string objName = tr.gameObject.name;
-                        if (objName.StartsWith("Danger area rect") ||
-                            objName.StartsWith("Laser Warning") ||
-                            objName.StartsWith("EnemyFalling trail") ||
-                            objName.StartsWith("BigVenomObj") ||
-                            objName.StartsWith("VenomObj") ||
-                            objName.StartsWith("Fireball(") ||
-                            objName.StartsWith("HolyArrowObj(") ||
-                            objName.StartsWith("HomingArrowObj("))
-                        {
-                            _cachedHazardTransforms.Add(tr);
-                        }
+						if (objName.StartsWith("Danger area rect") ||
+							objName.StartsWith("Laser Warning") ||
+							objName.StartsWith("EnemyFalling trail") ||
+							objName.StartsWith("BigVenomObj") ||
+							objName.StartsWith("VenomObj") ||
+							objName.StartsWith("Fireball(") ||
+							objName.StartsWith("HolyArrowObj(") ||
+							objName.StartsWith("HomingArrowObj(") ||
+							objName.StartsWith("Boulder") ||
+							objName.StartsWith("Icicle") ||
+							objName.StartsWith("FrozenSpike") ||
+							objName.StartsWith("Tar") ||
+							objName.StartsWith("MoonRock") ||
+							objName.StartsWith("HomingRock"))
+						{
+							_cachedHazardTransforms.Add(tr);
+						}
                     }
                 }
 
@@ -858,13 +891,29 @@ namespace BallXPitBotPlugin
                     float wallTop = 10.2f;
                     float wallBottom = -9.6f;
 
-                    // Находим самого опасного врага (самый нижний, либо критически близкий к игроку)
+                    // Находим самого опасного врага:
+                    // 1) Приоритет №1 — враг, который зашёл герою за спину (ep.y < py - 0.3f)
+                    // 2) Приоритет №2 — враг в критической близости (< 2.5 юнита)
+                    // 3) Приоритет №3 — самый нижний враг на арене
                     Vector2 targetEnemy = new Vector2(lowestEnemyX, lowestEnemyY);
-                    if (_enemyPositions.Count > 0)
+                    bool hasEnemyBehind = false;
+                    float worstBehindY = 99f;
+
+                    foreach (var ep in _enemyPositions)
+                    {
+                        if (ep.y < py - 0.3f && ep.y < worstBehindY)
+                        {
+                            worstBehindY = ep.y;
+                            targetEnemy = ep;
+                            hasEnemyBehind = true;
+                        }
+                    }
+
+                    if (!hasEnemyBehind && _enemyPositions.Count > 0)
                     {
                         Vector2 closest = _enemyPositions[0];
                         float distClosestSq = (closest.x - px) * (closest.x - px) + (closest.y - py) * (closest.y - py);
-                        if (distClosestSq < 6.25f) // ближе 2.5 юнитов — приоритет самообороне на 360°
+                        if (distClosestSq < 6.25f)
                         {
                             targetEnemy = closest;
                         }
