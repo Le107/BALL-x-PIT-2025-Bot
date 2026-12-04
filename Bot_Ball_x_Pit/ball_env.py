@@ -436,8 +436,15 @@ class BallXPitEnv(gym.Env):
                     reward += 1.0 * min(killed, 4)
                 self.last_enemy_count = enemy_count
 
+                # Штраф, если враг подошёл к самому дну арены или зашёл герою за спину (ниже py)
+                player_y = float(raw.item(6))
                 if lowest_enemy_y < -7.5:
-                    reward -= 0.30
+                    reward -= 0.35
+
+                if lowest_enemy_y < player_y - 0.4:
+                    # Чем глубже враг зашёл за спину героя, тем сильнее штраф
+                    breach_depth = min(player_y - lowest_enemy_y, 4.0)
+                    reward -= 0.25 + 0.15 * breach_depth
 
                 if cur_xp > self.last_xp:
                     reward += 1.0
