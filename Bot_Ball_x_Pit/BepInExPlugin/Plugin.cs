@@ -44,11 +44,14 @@ namespace BallXPitBotPlugin
         private IntPtr _pBuf = IntPtr.Zero;
 
         private bool _botActive = false;
+		private bool _wasOverriding = false;
         private float _cmdMoveX = 0f;
         private float _cmdMoveY = 0f;
         private float _targetTimeScale = 1.0f;
         private int _uiBtnIndex = -1;
         private int _ballPickCursor = 0;
+        private int _comboSeenCount = 0;          // false = в первый раз пропускаем, true = во второй выбираем
+        private bool _comboCountedThisOpen = false;   // защита от двойного переключения за одно открытие окна Р/С/Р
         private float _arenaHalfWidth = 4.50f;
 		private float _lowestEnemyY = 99f;
         private float _lastCmdTimestamp = -1f;
@@ -225,10 +228,14 @@ namespace BallXPitBotPlugin
                         Player.I.IsOverridingInput = true;
                         Player.I.InputXOverride = _cmdMoveX;
                         Player.I.InputYOverride = safeMoveY;
+						_wasOverriding = true;						
                     }
-                    else
+                    else if (_wasOverriding)
                     {
                         Player.I.IsOverridingInput = false;
+                        Player.I.InputXOverride = 0f;
+                        Player.I.InputYOverride = 0f;
+                        _wasOverriding = false;
                     }
                 }
             }
@@ -286,6 +293,10 @@ namespace BallXPitBotPlugin
             try
             {
                 bool luiActive = (LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy);
+                if (!luiActive || LevelUpUI.I.PanelFuser == null || !LevelUpUI.I.PanelFuser.gameObject.activeInHierarchy)
+                {
+                    _comboCountedThisOpen = false;
+                }
                 var coolBtns = UnityEngine.Object.FindObjectsOfType<CoolButton>();
 
                 // 0. Диалоговые окна ("Башня некроманта" при GameState=kRevive и др.) -> жмём верхнюю кнопку ("Да")
@@ -328,7 +339,7 @@ namespace BallXPitBotPlugin
                 {
                     var lui = LevelUpUI.I;
 
-                    // 1.1. Окно Р/С/Р (Развитие -> Слияние -> Расщепление)
+                    // 1.1. Окно Р/С/Р (Развитие -> Слияние через раз -> Расщепление)
                     if (lui.PanelFuser != null && lui.PanelFuser.gameObject.activeInHierarchy)
                     {
                         if (lui.BtnFuserEvolution != null && lui.BtnFuserEvolution.gameObject.activeInHierarchy && lui.BtnFuserEvolution.IsAvailable)
@@ -336,11 +347,23 @@ namespace BallXPitBotPlugin
                             lui.BtnFuserEvolution.OnClicked();
                             return;
                         }
+
                         if (lui.BtnFuserCombo != null && lui.BtnFuserCombo.gameObject.activeInHierarchy && lui.BtnFuserCombo.IsAvailable)
                         {
-                            lui.BtnFuserCombo.OnClicked();
-                            return;
+                            if (!_comboCountedThisOpen)
+                            {
+                                _comboCountedThisOpen = true;
+                                _comboSeenCount++;
+                            }
+
+                            // Выбираем Слияние только на каждый 2-й раз (чётные: 2, 4, 6...)
+                            if (_comboSeenCount % 2 == 0)
+                            {
+                                lui.BtnFuserCombo.OnClicked();
+                                return;
+                            }
                         }
+
                         if (lui.BtnFuserFreeUpgrades != null && lui.BtnFuserFreeUpgrades.gameObject.activeInHierarchy && lui.BtnFuserFreeUpgrades.IsAvailable)
                         {
                             lui.BtnFuserFreeUpgrades.OnClicked();
@@ -469,6 +492,25 @@ namespace BallXPitBotPlugin
                         lui.OnContinueClicked();
                         return;
                     }
+					// 1.7. Окно найденного чертежа в середине боя (GameState.kFoundBlueprint -> Backing/RowBtns -> BtnBase)
+					if (GameMgr.I != null && GameMgr.I.CurState == GameState.kFoundBlueprint)
+					{
+						foreach (var b in coolBtns)
+						{
+							if (b != null && b.gameObject.activeInHierarchy && b.IsInteractable() && b.transform.parent != null)
+							{
+								string pName = b.transform.parent.name;
+								string gpName = (b.transform.parent.parent != null) ? b.transform.parent.parent.name : "";
+
+								if (gpName == "Backing" && pName == "RowBtns" && b.gameObject.name == "BtnBase")
+								{
+									SimulatePointerClick(b.gameObject);
+									b.OnClicked?.Invoke();
+									return;
+								}
+							}
+						}
+					}
                 }
 
                 // 2. Экран победы / конца игры (kGameOver)
@@ -556,6 +598,14 @@ namespace BallXPitBotPlugin
                     if (st == GameState.kGameOver) stateCode = 2;
                     else if (st == GameState.kPlaying && Time.timeScale > 0.05f && !isLevelUpOpen) stateCode = 0;
                     else stateCode = 1;
+                }
+
+                // На базе / в меню не сканируем врагов и объекты — сразу пишем stateCode = 3
+                if (stateCode == 3)
+                {
+                    _stateOut[0] = 3f;
+                    Marshal.Copy(_stateOut, 0, _pBuf, 1);
+                    return;
                 }
 
                 float hp = (InGameUI.I != null) ? InGameUI.I._curDisplayedHealth : 0f;
@@ -694,6 +744,7 @@ namespace BallXPitBotPlugin
 
                         string objName = tr.gameObject.name;
 						if (objName.StartsWith("Danger area rect") ||
+							objName.StartsWith("Danger area circle(") ||
 							objName.StartsWith("Laser Warning") ||
 							objName.StartsWith("EnemyFalling trail") ||
 							objName.StartsWith("BigVenomObj") ||
@@ -784,6 +835,26 @@ namespace BallXPitBotPlugin
                             }
                         }
                     }
+                    else if (objName.StartsWith("Danger area circle("))
+                    {
+                        Vector2 center = new Vector2(tr.position.x, tr.position.y);
+                        float circleScale = Mathf.Max(tr.localScale.x, 1.0f);
+                        float dangerRadius = 1.45f * circleScale;
+
+                        Vector2 toPlayer = new Vector2(px - center.x, py - center.y);
+                        float dist = toPlayer.magnitude;
+
+                        // Если игрок внутри или близко к красной зоне круга
+                        if (dist <= dangerRadius + 0.8f)
+                        {
+                            // Ставим виртуальную точку угрозы чуть ближе к игроку со стороны центра круга,
+                            // чтобы вытолкнуть героя наружу из большого круга (scale=2.0)
+                            Vector2 pushDir = (dist > 0.05f) ? (toPlayer / dist) : new Vector2((px > 0f ? -1f : 1f), -0.5f).normalized;
+                            float virtualOffset = Mathf.Max(0f, dist - 0.55f);
+                            Vector2 threatPoint = center + pushDir * virtualOffset;
+                            _projectileThreats.Add(threatPoint);
+                        }
+                    }					
                     else
                     {
                         Vector3 hpPos = tr.position;
