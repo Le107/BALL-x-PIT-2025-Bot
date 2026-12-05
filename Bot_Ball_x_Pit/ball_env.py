@@ -287,8 +287,8 @@ class BallXPitEnv(gym.Env):
         if current_state_code == 3:
             if not self.on_base:
                 self.on_base = True
+                self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
                 print("\n[ПАУЗА] Бот на паузе — вы находитесь на базе (или в меню).")
-            self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
             self.frozen_ticks = 0
             time.sleep(0.15)
             return self._normalize_obs(current_raw), 0.0, False, False, info
