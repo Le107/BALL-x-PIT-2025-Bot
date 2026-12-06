@@ -502,21 +502,10 @@ class BallXPitEnv(gym.Env):
         self.last_frozen_state = None
         self.frozen_ticks = 0
 
-        wait_start = time.time()
-        while time.time() - wait_start < 5.0:
-            self._update_human_mode_state()
-            self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
-            time.sleep(0.1)
-
-        if not self.human_mode:
-            self._send_to_plugin(active=True, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=99)
-            time.sleep(0.35)
-            self._send_to_plugin(active=True, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=0)
-            time.sleep(0.35)
-            self._send_to_plugin(active=True, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=1)
-            time.sleep(0.7)
-
+        # Не отправляем никаких кликов при сбросе среды, чтобы не нажать кнопки на базе
         self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
+        time.sleep(0.2)
+
         raw = self._read_raw_from_plugin()
         self.last_hp = float(raw.item(1))
         self.last_xp = float(raw.item(3))
