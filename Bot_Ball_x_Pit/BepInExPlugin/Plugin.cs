@@ -50,8 +50,10 @@ namespace BallXPitBotPlugin
         private float _targetTimeScale = 1.0f;
         private int _uiBtnIndex = -1;
         private int _ballPickCursor = 0;
-        private int _comboSeenCount = 0;          // false = в первый раз пропускаем, true = во второй выбираем
-        private bool _comboCountedThisOpen = false;   // защита от двойного переключения за одно открытие окна Р/С/Р
+        private int _comboSeenCount = 0;
+        private bool _comboCountedThisOpen = false;
+		private bool _movingUpToFive = false;
+		private bool _returningToBase = false;
         private float _arenaHalfWidth = 4.50f;
 		private float _lowestEnemyY = 99f;
         private float _lastCmdTimestamp = -1f;
@@ -199,13 +201,104 @@ namespace BallXPitBotPlugin
             }
         }
 
+        private bool IsHeroCogitator()
+        {
+            try
+            {
+                if (Player.I == null) return false;
+                string pName = Player.I.gameObject.name;
+                if (pName.Contains("Cogitator")) return true;
+
+                foreach (var tr in Player.I.GetComponentsInChildren<Transform>(false))
+                {
+                    if (tr != null && tr.gameObject.name.Contains("Cogitator"))
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private bool IsHeroRadicalAI()
+        {
+            try
+            {
+                if (Player.I == null) return false;
+                string pName = Player.I.gameObject.name;
+                if (pName.Contains("RadicalAI") || pName.Contains("Radical")) return true;
+
+                foreach (var tr in Player.I.GetComponentsInChildren<Transform>(false))
+                {
+                    if (tr != null && (tr.gameObject.name.Contains("RadicalAI") || tr.gameObject.name.Contains("Radical")))
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private void ApplyControl()
         {
+            if (IsHeroRadicalAI())
+            {
+                if (_wasOverriding && Player.I != null)
+                {
+                    Player.I.IsOverridingInput = false;
+                    Player.I.InputXOverride = 0f;
+                    Player.I.InputYOverride = 0f;
+                    _wasOverriding = false;
+                }
+                return;
+            }
+			
+			if (_botActive && GameMgr.I != null && GameMgr.I.CurState == GameState.kEndingGame)
+			{
+				try
+				{
+					if (Player.I != null)
+					{
+						Vector3 curPos = Player.I.transform.position;
+						
+						float targetY = _movingUpToFive ? 5.0f : 3.0f;
+						Vector3 targetPos = new Vector3(0.0f, targetY, curPos.z);
+						
+						Vector2 toTarget = new Vector2(targetPos.x - curPos.x, targetPos.y - curPos.y);
+						Vector2 dir = (toTarget.sqrMagnitude > 0.001f) ? toTarget.normalized : Vector2.up;
+
+						Player.I.IsOverridingInput = true;
+						Player.I.InputXOverride = dir.x;
+						Player.I.InputYOverride = dir.y;
+						_wasOverriding = true;
+
+						if (toTarget.sqrMagnitude > 0.02f)
+						{
+							float step = 6.0f * Time.unscaledDeltaTime;
+							Player.I.transform.position = Vector3.MoveTowards(curPos, targetPos, step);
+
+							foreach (var tr in Player.I.GetComponentsInChildren<Transform>(false))
+							{
+								if (tr != null && tr != Player.I.transform && tr.gameObject.name.Contains("CharController"))
+								{
+									tr.position = Vector3.MoveTowards(tr.position, targetPos, step);
+								}
+							}
+						}
+						else
+						{
+							// Как только дошли до текущей точки — меняем направление на противоположное
+							_movingUpToFive = !_movingUpToFive;
+						}
+					}
+				}
+				catch { }
+				return;
+			}
+
             try
             {
                 if (Player.I != null)
                 {
-                    if (_botActive)
+                   if (_botActive)
                     {
                         float safeMoveY = _cmdMoveY;
                         float py = Player.I.transform.position.y;
@@ -250,7 +343,14 @@ namespace BallXPitBotPlugin
             {
                 if (Time.unscaledTime >= _nextAutoUiTime)
                 {
-                    bool isNotFighting = (GameMgr.I != null && GameMgr.I.CurState != GameState.kPlaying);
+                    // Если мы на базе (GameMgr.I == null) или уже нажали "Вернуться на базу" — ничего не кликаем
+                    if (GameMgr.I == null || _returningToBase)
+                    {
+                        _uiBtnIndex = -1;
+                        return;
+                    }
+
+                    bool isNotFighting = (GameMgr.I.CurState != GameState.kPlaying);
                     bool hasOpenMenu = isNotFighting ||
                                        (_uiBtnIndex >= 0) ||
                                        (Time.timeScale <= 0.05f) ||
@@ -338,9 +438,10 @@ namespace BallXPitBotPlugin
                 if (luiActive)
                 {
                     var lui = LevelUpUI.I;
+                    bool isCogitator = IsHeroCogitator();
 
-                    // 1.1. Окно Р/С/Р (Развитие -> Слияние через раз -> Расщепление)
-                    if (lui.PanelFuser != null && lui.PanelFuser.gameObject.activeInHierarchy)
+                    // 1.1. Окно Р/С/Р (Развитие -> Слияние -> Расщепление)
+                    if (!isCogitator && lui.PanelFuser != null && lui.PanelFuser.gameObject.activeInHierarchy)
                     {
                         if (lui.BtnFuserEvolution != null && lui.BtnFuserEvolution.gameObject.activeInHierarchy && lui.BtnFuserEvolution.IsAvailable)
                         {
@@ -463,35 +564,39 @@ namespace BallXPitBotPlugin
                     }
 
                     // 1.5. Выбор карточки улучшений (UpgradeList -> LevelUpBtn)
-                    var cards = new List<CoolButton>();
-                    foreach (var b in coolBtns)
+                    if (!isCogitator)
                     {
-                        if (b != null && b.gameObject.activeInHierarchy && b.IsInteractable() &&
-                            b.transform.parent != null && b.transform.parent.name == "UpgradeList" &&
-                            b.gameObject.name.StartsWith("LevelUpBtn"))
+                        var cards = new List<CoolButton>();
+                        foreach (var b in coolBtns)
                         {
-                            cards.Add(b);
+                            if (b != null && b.gameObject.activeInHierarchy && b.IsInteractable() &&
+                                b.transform.parent != null && b.transform.parent.name == "UpgradeList" &&
+                                b.gameObject.name.StartsWith("LevelUpBtn"))
+                            {
+                                cards.Add(b);
+                            }
+                        }
+
+                        if (cards.Count > 0)
+                        {
+                            cards.Sort((a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
+
+                            int cIdx = (_ballPickCursor + index) % cards.Count;
+                            _ballPickCursor++;
+                            var chosenCard = (CoolButton)cards.ToArray().GetValue(cIdx)!;
+
+                            SimulatePointerClick(chosenCard.gameObject);
+                            return;
                         }
                     }
 
-                    if (cards.Count > 0)
-                    {
-                        cards.Sort((a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
-
-                        int cIdx = (_ballPickCursor + index) % cards.Count;
-                        _ballPickCursor++;
-                        var chosenCard = (CoolButton)cards.ToArray().GetValue(cIdx)!;
-
-                        SimulatePointerClick(chosenCard.gameObject);
-                        return;
-                    }
-
                     // 1.6. Резервное закрытие окна "Новый уровень!" (CharInfoPanel / BasicInfoPanel)
-                    if (lui.PanelFuser == null || !lui.PanelFuser.gameObject.activeInHierarchy)
+                    if (!isCogitator && (lui.PanelFuser == null || !lui.PanelFuser.gameObject.activeInHierarchy))
                     {
                         lui.OnContinueClicked();
                         return;
                     }
+
 					// 1.7. Окно найденного чертежа в середине боя (GameState.kFoundBlueprint -> Backing/RowBtns -> BtnBase)
 					if (GameMgr.I != null && GameMgr.I.CurState == GameState.kFoundBlueprint)
 					{
@@ -517,7 +622,7 @@ namespace BallXPitBotPlugin
                 CoolButton btnGood = null;
                 CoolButton btnHarvest = null;
                 CoolButton btnEndless = null;
-                CoolButton btnRestart = null;
+                CoolButton btnBase = null;
 
                 foreach (var b in coolBtns)
                 {
@@ -538,7 +643,7 @@ namespace BallXPitBotPlugin
                     else if (pName == "RowBtns")
                     {
                         if (b.gameObject.name == "BtnEndless") btnEndless = b;
-                        else if (b.gameObject.name == "BtnRestart") btnRestart = b;
+                        else if (b.gameObject.name == "BtnBase") btnBase = b;
                     }
                 }
 
@@ -566,13 +671,14 @@ namespace BallXPitBotPlugin
                     return;
                 }
 
-                // 2.4. Иначе жмём "Повторить" (BtnRestart) при поражении
-                if (btnRestart != null)
-                {
-                    SimulatePointerClick(btnRestart.gameObject);
-                    btnRestart.OnClicked?.Invoke();
-                    return;
-                }
+				// 2.4. Иначе жмём "Вернуться на базу" (BtnBase) ОДИН раз и блокируем дальнейшие клики
+				if (btnBase != null && !_returningToBase)
+				{
+					_returningToBase = true;
+					SimulatePointerClick(btnBase.gameObject);
+					_nextAutoUiTime = Time.unscaledTime + 3.0f;
+					return;
+				}
 
                 if (GameOverUI.I != null && GameOverUI.I.gameObject.activeInHierarchy)
                 {
@@ -591,13 +697,27 @@ namespace BallXPitBotPlugin
             try
             {
                 int stateCode = 3;
-                if (GameMgr.I != null)
+                if (GameMgr.I == null)
+                {
+                    _returningToBase = false;
+                }
+                else
                 {
                     var st = GameMgr.I.CurState;
+                    if (st == GameState.kPlaying)
+                    {
+                        _returningToBase = false;
+                    }
+
                     bool isLevelUpOpen = (LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy);
                     if (st == GameState.kGameOver) stateCode = 2;
                     else if (st == GameState.kPlaying && Time.timeScale > 0.05f && !isLevelUpOpen) stateCode = 0;
                     else stateCode = 1;
+                }
+				
+                if (IsHeroRadicalAI())
+                {
+                    stateCode = 3;
                 }
 
                 // На базе / в меню не сканируем врагов и объекты — сразу пишем stateCode = 3
