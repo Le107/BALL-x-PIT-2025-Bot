@@ -371,6 +371,10 @@ class BallXPitEnv(gym.Env):
 
         state_code = int(raw.item(0))
         cur_hp = float(raw.item(1))
+        state_code = int(raw.item(0))
+        cur_hp = float(raw.item(1))
+        max_hp = max(float(raw.item(2)), 1.0)
+        cur_xp = float(raw.item(3))
         cur_xp = float(raw.item(3))
         has_gem = float(raw.item(7)) > 0.5
         gem_dx = float(raw.item(8))
@@ -399,7 +403,9 @@ class BallXPitEnv(gym.Env):
         if state_code == 0:
             self.survival_steps += 1
             if self.in_menu:
-                reward += 5.0
+                # Базовая награда за выход в бой + бонус, если управился быстро (< 10 тиков)
+                fast_menu_bonus = 1.0 if self.steps_in_menu <= 10 else 0.0
+                reward += 5.0 + fast_menu_bonus
                 self.in_menu = False
                 self.steps_in_menu = 0
                 self.last_hp = cur_hp
@@ -410,7 +416,7 @@ class BallXPitEnv(gym.Env):
             else:
                 reward += min(0.08 + (self.survival_steps * 0.0002), 0.35)
                 
-                # Награда за совпадение направления выстрела с оптимальным вектором (косинусное сходство)
+                # Награда за совпадение направления выстрела с оптимальным вектором
                 aim_len = math.hypot(aim_x, aim_y)
                 if aim_len > 0.05:
                     cos_sim = (aim_x / aim_len) * best_aim_vx + (aim_y / aim_len) * best_aim_vy
@@ -422,12 +428,13 @@ class BallXPitEnv(gym.Env):
                     reward += 1.0 * min(killed, 4)
                 self.last_enemy_count = enemy_count
 
-                # Штраф, если самый нижний враг перешёл середину поля (y < 0.0)
-                # При этом отключаем штраф за близость к врагу, чтобы бот приоритетно добивал нижних врагов
+                # Зеркальный контроль поля: штраф, если враг ниже середины, и бонус, если все враги высоко
                 enemy_past_midfield = (lowest_enemy_y < 0.0)
                 if enemy_past_midfield:
                     depth_past_mid = min(-lowest_enemy_y / 10.0, 1.0)
                     reward -= (0.20 + 0.45 * depth_past_mid)
+                elif enemy_count > 0 and lowest_enemy_y > 2.0:
+                    reward += 0.10
 
                 if cur_xp > self.last_xp:
                     reward += 1.0
@@ -456,8 +463,15 @@ class BallXPitEnv(gym.Env):
                 if nearest_proj_dist < 1.5:
                     reward -= 0.50 * ((1.5 - nearest_proj_dist) / 1.5)
 
-                if cur_hp < self.last_hp:
-                    reward -= 2.0
+                # Зеркальный контроль здоровья: штраф за урон и награда за лечение
+                # Масштабированный контроль здоровья: пропорционально доле от max_hp
+                hp_diff = cur_hp - self.last_hp
+                if hp_diff < -0.01:
+                    loss_ratio = (-hp_diff) / max_hp
+                    reward -= float(np.clip(loss_ratio * 15.0, 0.5, 6.0))
+                elif hp_diff > 0.01:
+                    heal_ratio = hp_diff / max_hp
+                    reward += float(np.clip(heal_ratio * 11.0, 0.25, 4.5))
                 self.last_hp = cur_hp
         else:
             self.last_gem_dist = None
