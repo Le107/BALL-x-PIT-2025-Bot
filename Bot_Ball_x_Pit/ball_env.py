@@ -390,20 +390,6 @@ class BallXPitEnv(gym.Env):
         truncated = False
 
         if state_code == 2:
-            if not self.human_mode:
-                for step_idx in range(10):
-                    self._send_to_plugin(active=True, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=90 + step_idx)
-                    time.sleep(0.25)
-                    recheck_raw = self._read_raw_from_plugin()
-                    if int(recheck_raw.item(0)) != 2:
-                        reward += 15.0
-                        self.last_hp = float(recheck_raw.item(1))
-                        self.last_xp = float(recheck_raw.item(3))
-                        self.last_enemy_count = int(recheck_raw.item(16))
-                        self.last_pickup_count = int(recheck_raw.item(19))
-                        self.last_gem_dist = None
-                        return self._normalize_obs(recheck_raw), reward, False, False, info
-
             self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
             time_survival_bonus = min(self.survival_steps * 0.03, 30.0)
             reward = -10.0 + time_survival_bonus
@@ -436,15 +422,12 @@ class BallXPitEnv(gym.Env):
                     reward += 1.0 * min(killed, 4)
                 self.last_enemy_count = enemy_count
 
-                # Штраф, если враг подошёл к самому дну арены или зашёл герою за спину (ниже py)
-                player_y = float(raw.item(6))
-                if lowest_enemy_y < -7.5:
-                    reward -= 0.35
-
-                if lowest_enemy_y < player_y - 0.4:
-                    # Чем глубже враг зашёл за спину героя, тем сильнее штраф
-                    breach_depth = min(player_y - lowest_enemy_y, 4.0)
-                    reward -= 0.25 + 0.15 * breach_depth
+                # Штраф, если самый нижний враг перешёл середину поля (y < 0.0)
+                # При этом отключаем штраф за близость к врагу, чтобы бот приоритетно добивал нижних врагов
+                enemy_past_midfield = (lowest_enemy_y < 0.0)
+                if enemy_past_midfield:
+                    depth_past_mid = min(-lowest_enemy_y / 10.0, 1.0)
+                    reward -= (0.20 + 0.45 * depth_past_mid)
 
                 if cur_xp > self.last_xp:
                     reward += 1.0
@@ -466,7 +449,7 @@ class BallXPitEnv(gym.Env):
                     self.last_gem_dist = None
 
                 nearest_enemy_dist = math.hypot(e1_dx, e1_dy)
-                if nearest_enemy_dist < 1.2:
+                if not enemy_past_midfield and nearest_enemy_dist < 1.2:
                     reward -= 0.35
 
                 nearest_proj_dist = math.hypot(p1_dx, p1_dy)
