@@ -42,7 +42,6 @@ namespace BallXPitBotPlugin
 
         private IntPtr _hMapFile = IntPtr.Zero;
         private IntPtr _pBuf = IntPtr.Zero;
-
         private bool _botActive = false;
 		private bool _wasOverriding = false;
         private float _cmdMoveX = 0f;
@@ -59,6 +58,55 @@ namespace BallXPitBotPlugin
         private float _lastCmdTimestamp = -1f;
         private float _lastCmdTime = 0f;
         private float _nextAutoUiTime = 0f;
+        private string _lastPickedItemName = "";
+		private string _firstComboBallName = "";
+        private readonly byte[] _cardsByteBuf = new byte[360];
+
+        private static string GetCleanItemId(GameObject go)
+        {
+            if (go == null) return "";
+            var sprites = new List<string>();
+            try
+            {
+                // 1. Проверяем стандартные UI Image
+                foreach (var img in go.GetComponentsInChildren<UnityEngine.UI.Image>(false))
+                {
+                    if (img != null && img.sprite != null)
+                    {
+                        string sName = img.sprite.name;
+                        if (!sName.Contains("panel") && !sName.Contains("button") &&
+                            !sName.Contains("backing") && !sName.Contains("bar") &&
+                            !sName.Contains("grid") && !sName.Contains("frame") &&
+                            sName != "x" && sName != "pixel")
+                        {
+                            if (!sprites.Contains(sName))
+                                sprites.Add(sName);
+                        }
+                    }
+                }
+
+                // 2. Если Image не нашёлся — проверяем RawImage (texture.name)
+                if (sprites.Count == 0)
+                {
+                    foreach (var raw in go.GetComponentsInChildren<UnityEngine.UI.RawImage>(false))
+                    {
+                        if (raw != null && raw.texture != null)
+                        {
+                            string tName = raw.texture.name;
+                            if (!string.IsNullOrEmpty(tName) && !tName.Contains("panel") && !tName.Contains("button"))
+                            {
+                                if (!sprites.Contains(tName))
+                                    sprites.Add(tName);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // Возвращаем пустую строку вместо go.name ("LevelUpBtn"), если иконка ещё не загрузилась
+            return sprites.Count > 0 ? string.Join("+", sprites) : "";
+        }
 
         // Предвыделенные буферы без GC-аллокаций
         private readonly float[] _stateOut = new float[30];
@@ -89,13 +137,93 @@ namespace BallXPitBotPlugin
             WriteStateToMemory();
         }
 
+        private static string ExtractAllTextsFromTransform(Transform root)
+        {
+            if (root == null) return "";
+            var parts = new List<string>();
+            try
+            {
+                foreach (var comp in root.GetComponentsInChildren<Component>(false))
+                {
+                    if (comp == null) continue;
+                    var ilType = comp.GetIl2CppType();
+                    string tName = ilType.Name;
+                    if (tName == "Transform" || tName == "RectTransform" || tName == "CanvasRenderer" || tName == "Image")
+                        continue;
+
+                    var prop = ilType.GetProperty("text") ?? ilType.GetProperty("Text");
+                    if (prop != null)
+                    {
+                        var valObj = prop.GetValue(comp, null);
+                        if (valObj != null)
+                        {
+                            string txt = valObj.ToString().Replace("\r", " ").Replace("\n", " ").Trim();
+                            if (!string.IsNullOrEmpty(txt) && !parts.Contains(txt))
+                            {
+                                parts.Add($"{txt} ({tName})");
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return parts.Count > 0 ? string.Join(" | ", parts) : "<без текста>";
+        }
+
+        private static string ExtractCardIdentity(GameObject go)
+        {
+            if (go == null) return "";
+            var info = new List<string>();
+            try
+            {
+                string texts = ExtractAllTextsFromTransform(go.transform);
+                if (texts != "<без текста>")
+                    info.Add($"TXT:[{texts}]");
+
+                foreach (var comp in go.GetComponentsInChildren<Component>(false))
+                {
+                    if (comp == null) continue;
+                    var ilType = comp.GetIl2CppType();
+                    string tName = ilType.Name;
+
+                    if (tName == "Image")
+                    {
+                        var img = comp.TryCast<UnityEngine.UI.Image>();
+                        if (img != null && img.sprite != null && !img.sprite.name.Contains("Frame") && !img.sprite.name.Contains("Bg"))
+                        {
+                            info.Add($"SPR:{img.sprite.name}");
+                        }
+                    }
+                    else if (!tName.StartsWith("TextMesh") && tName != "Transform" && tName != "RectTransform" && tName != "CanvasRenderer" && tName != "CoolButton")
+                    {
+                        info.Add($"COMP:{tName}");
+                        foreach (var prop in ilType.GetProperties())
+                        {
+                            string pName = prop.Name;
+                            if (pName.Contains("Type") || pName.Contains("Upgrade") || pName.Contains("Ball") || pName.Contains("Passive") || pName.Contains("Id") || pName.Contains("Name"))
+                            {
+                                try
+                                {
+                                    var val = prop.GetValue(comp, null);
+                                    if (val != null) info.Add($"{pName}={val}");
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return info.Count > 0 ? string.Join(" | ", info) : "<пусто>";
+        }
+
         private void ScanAllButtonsOnF10()
         {
             try
             {
                 if (Input.GetKeyDown(KeyCode.F10))
                 {
-                    _scanLog.LogInfo("================ [F10] СКАН ВСЕХ КНОПОК НА ЭКРАНЕ ================");
+                    _scanLog.LogInfo("================ [F10] СКАН ВСЕХ КНОПОК И КАРТОЧЕК НА ЭКРАНЕ ================");
                     _scanLog.LogInfo($"GameState={(GameMgr.I != null ? GameMgr.I.CurState.ToString() : "null")} | TimeScale={Time.timeScale:F2} | LevelUpUI={(LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy)}");
 
                     var coolBtns = UnityEngine.Object.FindObjectsOfType<CoolButton>();
@@ -105,20 +233,55 @@ namespace BallXPitBotPlugin
                         {
                             string p1 = (b.transform.parent != null) ? b.transform.parent.name : "root";
                             string p2 = (b.transform.parent != null && b.transform.parent.parent != null) ? b.transform.parent.parent.name + "/" : "";
-                            _scanLog.LogInfo($"  [CoolButton] {p2}{p1} -> {b.gameObject.name} | interact={b.IsInteractable()}");
+                            string btnInfo = ExtractCardIdentity(b.gameObject);
+
+                            string extraInfo = "";
+                            if (b.gameObject.name.StartsWith("LevelUpBtn") && b.transform.parent != null && b.transform.parent.parent != null)
+                            {
+                                extraInfo = " || PARENT_UI=[" + ExtractAllTextsFromTransform(b.transform.parent.parent) + "]";
+                            }
+
+                            _scanLog.LogInfo($"  [CoolButton] {p2}{p1} -> {b.gameObject.name} | interact={b.IsInteractable()} | INFO=[{btnInfo}]{extraInfo}");
                         }
                     }
 
-                    var selectables = UnityEngine.Object.FindObjectsOfType<UnityEngine.UI.Selectable>();
-                    foreach (var s in selectables)
+                    if (LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy)
                     {
-                        if (s != null && s.gameObject.activeInHierarchy)
+                        var lui = LevelUpUI.I;
+                        _scanLog.LogInfo("  --- [ВСЁ СОДЕРЖИМОЕ LevelUpUI] ---");
+                        _scanLog.LogInfo($"  LevelUpUI AllTexts: {ExtractAllTextsFromTransform(lui.transform)}");
+
+                        if (lui.PanelFuser != null && lui.PanelFuser.gameObject.activeInHierarchy)
                         {
-                            string p1 = (s.transform.parent != null) ? s.transform.parent.name : "root";
-                            _scanLog.LogInfo($"  [Selectable] {p1} -> {s.gameObject.name} ({s.GetIl2CppType().Name}) | interact={s.interactable}");
+                            _scanLog.LogInfo("  --- [Р/С/Р PanelFuser АКТИВНА] ---");
+                            if (lui.BtnFuserEvolution != null && lui.BtnFuserEvolution.gameObject.activeInHierarchy)
+                                _scanLog.LogInfo($"    [Р/С/Р - Развитие] avail={lui.BtnFuserEvolution.IsAvailable} | INFO=[{ExtractCardIdentity(lui.BtnFuserEvolution.gameObject)}]");
+                            if (lui.BtnFuserCombo != null && lui.BtnFuserCombo.gameObject.activeInHierarchy)
+                                _scanLog.LogInfo($"    [Р/С/Р - Слияние] avail={lui.BtnFuserCombo.IsAvailable} | INFO=[{ExtractCardIdentity(lui.BtnFuserCombo.gameObject)}]");
+                            if (lui.BtnFuserFreeUpgrades != null && lui.BtnFuserFreeUpgrades.gameObject.activeInHierarchy)
+                                _scanLog.LogInfo($"    [Р/С/Р - Расщепление] avail={lui.BtnFuserFreeUpgrades.IsAvailable} | INFO=[{ExtractCardIdentity(lui.BtnFuserFreeUpgrades.gameObject)}]");
+                        }
+
+                        if (lui.ComboSelectItems != null)
+                        {
+                            foreach (var item in lui.ComboSelectItems)
+                            {
+                                if (item != null && item.gameObject.activeInHierarchy)
+                                    _scanLog.LogInfo($"    [ComboItem] {item.gameObject.name} | sel={item.IsSelected} | INFO=[{ExtractCardIdentity(item.gameObject)}]");
+                            }
+                        }
+
+                        if (lui.EvoSelectBtns != null)
+                        {
+                            foreach (var evo in lui.EvoSelectBtns)
+                            {
+                                if (evo != null && evo.gameObject.activeInHierarchy)
+                                    _scanLog.LogInfo($"    [EvoItem] {evo.gameObject.name} | INFO=[{ExtractCardIdentity(evo.gameObject)}]");
+                            }
                         }
                     }
-                    _scanLog.LogInfo("==================================================================");
+
+                    _scanLog.LogInfo("===========================================================================");
                 }
             }
             catch (Exception ex)
@@ -472,10 +635,11 @@ namespace BallXPitBotPlugin
                         }
                     }
 
-                    // 1.2. Экран слияния шаров
+                    // 1.2. Экран слияния шаров (формируем пару combo:шар1+шар2)
                     if (lui.ComboSelectItems != null)
                     {
                         var validComboItems = new List<ComboSelectItem>();
+                        ComboSelectItem alreadySelected = null;
                         int selectedCount = 0;
 
                         foreach (var item in lui.ComboSelectItems)
@@ -483,25 +647,69 @@ namespace BallXPitBotPlugin
                             if (item != null && item.gameObject.activeInHierarchy && item.Btn != null && item.Btn.IsInteractable())
                             {
                                 validComboItems.Add(item);
-                                if (item.IsSelected) selectedCount++;
+                                if (item.IsSelected)
+                                {
+                                    selectedCount++;
+                                    alreadySelected = item;
+                                }
                             }
                         }
 
                         if (validComboItems.Count >= 2)
                         {
-                            if (selectedCount < 2)
+                            // Сортируем слева направо, чтобы индексы 0..N совпадали с Python
+                            validComboItems.Sort((a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
+
+                            if (selectedCount == 0)
                             {
-                                foreach (var item in validComboItems)
+                                _firstComboBallName = "";
+                                int pickIdx = (index >= 0 && index < validComboItems.Count) ? index : 0;
+                                var firstItem = validComboItems[pickIdx];
+                                _firstComboBallName = GetCleanItemId(firstItem.gameObject);
+                                firstItem.OnClicked();
+                                return;
+                            }
+                            else if (selectedCount == 1)
+                            {
+                                string firstBall = !string.IsNullOrEmpty(_firstComboBallName)
+                                    ? _firstComboBallName
+                                    : (alreadySelected != null ? GetCleanItemId(alreadySelected.gameObject) : "");
+
+                                // Ищем второй шар по переданному индексу от Python (если он не совпал с уже выбранным)
+                                ComboSelectItem secondItem = null;
+                                if (index >= 0 && index < validComboItems.Count && !validComboItems[index].IsSelected)
                                 {
-                                    if (!item.IsSelected)
+                                    secondItem = validComboItems[index];
+                                }
+                                else
+                                {
+                                    foreach (var item in validComboItems)
                                     {
-                                        item.OnClicked();
-                                        return;
+                                        if (!item.IsSelected)
+                                        {
+                                            secondItem = item;
+                                            break;
+                                        }
                                     }
+                                }
+
+                                if (secondItem != null)
+                                {
+                                    string secondBall = GetCleanItemId(secondItem.gameObject);
+                                    // Сортируем имена по алфавиту, чтобы пара A+B и B+A всегда давала один ключ
+                                    string pairKey = string.CompareOrdinal(firstBall, secondBall) <= 0
+                                        ? $"{firstBall}+{secondBall}"
+                                        : $"{secondBall}+{firstBall}";
+
+                                    _lastPickedItemName = "combo:" + pairKey;
+                                    _firstComboBallName = "";
+                                    secondItem.OnClicked();
+                                    return;
                                 }
                             }
                             else
                             {
+                                // Выбраны оба шара — нажимаем "Соединить!" (BtnContinue)
                                 foreach (var b in coolBtns)
                                 {
                                     if (b != null && b.gameObject.activeInHierarchy && b.IsInteractable() && b.transform.parent != null)
@@ -512,7 +720,6 @@ namespace BallXPitBotPlugin
                                         if (gpName == "WrapperContents" && pName == "RowBtns" && b.gameObject.name == "BtnContinue")
                                         {
                                             SimulatePointerClick(b.gameObject);
-                                            b.OnClicked?.Invoke();
                                             return;
                                         }
                                     }
@@ -524,14 +731,20 @@ namespace BallXPitBotPlugin
                     // 1.3. Экран Развития (Evolution)
                     if (lui.EvoSelectBtns != null)
                     {
+                        var activeEvos = new List<EvoSelectBtn>();
                         foreach (var evoBtn in lui.EvoSelectBtns)
                         {
                             if (evoBtn != null && evoBtn.gameObject.activeInHierarchy)
-                            {
-                                SimulatePointerClick(evoBtn.gameObject);
-                                lui.SelectEvo(evoBtn);
-                                break;
-                            }
+                                activeEvos.Add(evoBtn);
+                        }
+                        activeEvos.Sort((a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
+                        if (activeEvos.Count > 0)
+                        {
+                            int eIdx = (index >= 0 && index < activeEvos.Count) ? index : 0;
+                            var chosenEvo = activeEvos[eIdx];
+                            _lastPickedItemName = "evo:" + GetCleanItemId(chosenEvo.gameObject);
+                            SimulatePointerClick(chosenEvo.gameObject);
+                            lui.SelectEvo(chosenEvo);
                         }
                     }
 
@@ -581,9 +794,10 @@ namespace BallXPitBotPlugin
                         {
                             cards.Sort((a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
 
-                            int cIdx = (_ballPickCursor + index) % cards.Count;
+                            int cIdx = (index >= 0 && index < cards.Count) ? index : (_ballPickCursor % cards.Count);
                             _ballPickCursor++;
-                            var chosenCard = (CoolButton)cards.ToArray().GetValue(cIdx)!;
+                            var chosenCard = cards[cIdx];
+                            _lastPickedItemName = GetCleanItemId(chosenCard.gameObject);
 
                             SimulatePointerClick(chosenCard.gameObject);
                             return;
@@ -1241,6 +1455,43 @@ namespace BallXPitBotPlugin
                 _stateOut[29] = bestAimVy;
 
                 Marshal.Copy(_stateOut, 0, _pBuf, 30);
+
+                var visibleOptions = new List<string>();
+                if (LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy)
+                {
+                    var coolBtns = UnityEngine.Object.FindObjectsOfType<CoolButton>();
+                    var cardBtns = new List<CoolButton>();
+                    foreach (var b in coolBtns)
+                    {
+                        if (b == null || !b.gameObject.activeInHierarchy || !b.IsInteractable()) continue;
+                        string bName = b.gameObject.name;
+                        if (bName.StartsWith("LevelUpBtn") || bName.StartsWith("EvoSelectBtn") || bName.StartsWith("ComboSelectBtn"))
+                        {
+                            cardBtns.Add(b);
+                        }
+                    }
+                    cardBtns.Sort((a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
+                    for (int i = 0; i < Mathf.Min(cardBtns.Count, 5); i++)
+                    {
+                        string bName = cardBtns[i].gameObject.name;
+                        string prefix = bName.StartsWith("EvoSelectBtn") ? "evo:" : (bName.StartsWith("ComboSelectBtn") ? "combo:" : "");
+                        string selTag = "";
+                        if (bName.StartsWith("ComboSelectBtn"))
+                        {
+                            var cItem = cardBtns[i].GetComponent<ComboSelectItem>();
+                            if (cItem != null && cItem.IsSelected) selTag = "[sel]";
+                        }
+                        visibleOptions.Add(prefix + selTag + GetCleanItemId(cardBtns[i].gameObject));
+                    }
+                }
+
+                string payload = $"picked:{_lastPickedItemName}|" + string.Join("|", visibleOptions);
+                Array.Clear(_cardsByteBuf, 0, _cardsByteBuf.Length);
+                byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(payload);
+                int copyLen = Mathf.Min(utf8.Length, _cardsByteBuf.Length - 2);
+                BitConverter.GetBytes((ushort)copyLen).CopyTo(_cardsByteBuf, 0);
+                Array.Copy(utf8, 0, _cardsByteBuf, 2, copyLen);
+                Marshal.Copy(_cardsByteBuf, 0, IntPtr.Add(_pBuf, 128), _cardsByteBuf.Length);
             }
             catch { }
         }
