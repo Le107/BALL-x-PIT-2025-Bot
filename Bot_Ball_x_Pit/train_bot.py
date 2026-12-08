@@ -31,9 +31,9 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
     """
     global _idle_steps
 
-    # Текущий кадр (последние 26 признаков) и предыдущий кадр из стека (для оценки скорости снарядов)
-    latest = obs_vec[-26:]
-    prev = obs_vec[-52:-26] if len(obs_vec) >= 52 else latest
+    # Текущий кадр (последние 27 признаков) и предыдущий кадр из стека
+    latest = obs_vec[-27:]
+    prev = obs_vec[-54:-27] if len(obs_vec) >= 54 else latest
 
     px_norm = float(latest.item(2))
     py_norm = float(latest.item(3))
@@ -161,7 +161,7 @@ class CyclicGuidanceCallback(BaseCallback):
     Автопилот постепенно уступает управление нейросети (от 70% до 15%),
     обучая её непрерывным векторам движения и прицеливания на 360°.
     """
-    def __init__(self, cycle_duration=20.0, start_ratio=0.70, end_ratio=0.15, decay_steps=150000, verbose=1):
+    def __init__(self, cycle_duration=60.0, start_ratio=0.70, end_ratio=0.15, decay_steps=150000, verbose=1):
         super().__init__(verbose)
         self.recorded_obs = []
         self.recorded_actions = []
@@ -275,7 +275,7 @@ checkpoint_callback = CheckpointCallback(
     name_prefix="ball_x_pit_vec360"
 )
 stop_callback = StopOnKeyCallback(stop_key="f12")
-cyclic_callback = CyclicGuidanceCallback(cycle_duration=20.0, start_ratio=0.70, end_ratio=0.15, decay_steps=150000)
+cyclic_callback = CyclicGuidanceCallback(cycle_duration=60.0, start_ratio=0.70, end_ratio=0.15, decay_steps=150000)
 callbacks = CallbackList([checkpoint_callback, stop_callback, cyclic_callback])
 
 model = None
@@ -299,7 +299,8 @@ if model is None:
         learning_rate=0.0003,
         n_steps=2048,
         batch_size=128,
-        ent_coef=0.005
+        ent_coef=0.005,
+        policy_kwargs=dict(log_std_init=-1.2)
     )
 
 print("\n=== ЦИКЛИЧЕСКОЕ ОБУЧЕНИЕ (ВЕКТОРНОЕ УПРАВЛЕНИЕ И ПРИЦЕЛИВАНИЕ 360°) ===")

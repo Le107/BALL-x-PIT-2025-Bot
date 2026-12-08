@@ -1,12 +1,15 @@
 import time
 import math
 import mmap
+import ctypes
 import struct
 import ctypes
 from ctypes import wintypes
 import numpy as np
 import pydirectinput
 import keyboard
+import os
+import json
 from pynput import mouse, keyboard as pynput_kb
 import gymnasium as gym
 from gymnasium import spaces
@@ -22,6 +25,247 @@ user32 = ctypes.windll.user32
 STATE_STRUCT = struct.Struct('<30f')
 CMD_STRUCT = struct.Struct('<6f')
 
+class CardEvaluator:
+    def __init__(self, filepath="models/card_stats.json"):
+        self.filepath = filepath
+        self.stats = {
+            "upgrades": {},
+            "evolutions": {},
+            "combos": {}
+        }
+        self.load()
+
+    def _get_category(self, card_id: str) -> str:
+        if card_id.startswith("evo:"):
+            return "evolutions"
+        if card_id.startswith("combo:"):
+            return "combos"
+        return "upgrades"
+
+    def _is_valid_card_id(self, card_id: str) -> bool:
+        if not card_id:
+            return False
+        clean = card_id.replace("evo:", "").replace("combo:", "").replace("[sel]", "").strip()
+        if not clean or clean.startswith("LevelUpBtn") or clean.startswith("EvoSelectBtn") or clean.startswith("ComboSelectBtn"):
+            return False
+        return True
+
+    def load(self):
+        if os.path.exists(self.filepath):
+            try:
+                with open(self.filepath, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if "upgrades" in data and "evolutions" in data and "combos" in data:
+                    for cat in ("upgrades", "evolutions", "combos"):
+                        self.stats[cat] = {k: v for k, v in data.get(cat, {}).items() if self._is_valid_card_id(k)}
+                else:
+                    for cid, entry in data.items():
+                        if self._is_valid_card_id(cid):
+                            cat = self._get_category(cid)
+                            self.stats[cat][cid] = entry
+                self.save()
+            except Exception:
+                self.stats = {"upgrades": {}, "evolutions": {}, "combos": {}}
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(self.filepath), exist_ok=True)
+            with open(self.filepath, "w", encoding="utf-8") as f:
+                json.dump(self.stats, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _get_top5_for_category(self, category: str) -> list[str]:
+        """Возвращает топ-5 проверенных (picks >= 2) сильных вариантов строго внутри указанной категории."""
+        cat_dict = self.stats.get(category, {})
+        tested = [
+            (card_id, data.get("avg_reward", 0.0))
+            for card_id, data in cat_dict.items()
+            if data.get("picks", 0) >= 2 and data.get("avg_reward", 0.0) > 0.0
+        ]
+        tested.sort(key=lambda x: x[1], reverse=True)
+        return [card_id for card_id, _ in tested[:5]]
+
+    def _make_combo_pair_key(self, ball_a: str, ball_b: str) -> str:
+        clean_a = ball_a.replace("combo:", "").replace("[sel]", "")
+        clean_b = ball_b.replace("combo:", "").replace("[sel]", "")
+        pair = "+".join(sorted([clean_a, clean_b]))
+        return f"combo:{pair}"
+
+    def _choose_combo_pair_index(self, options: list[str]) -> int:
+        selected_idx = -1
+        for idx, opt in enumerate(options):
+            if "[sel]" in opt:
+                selected_idx = idx
+                break
+
+        cat_dict = self.stats.setdefault("combos", {})
+        top5 = self._get_top5_for_category("combos")
+
+        candidate_pairs = []
+        if selected_idx != -1:
+            first_ball = options[selected_idx]
+            for idx, second_ball in enumerate(options):
+                if idx != selected_idx and second_ball:
+                    pair_key = self._make_combo_pair_key(first_ball, second_ball)
+                    candidate_pairs.append((pair_key, idx))
+        else:
+            for i in range(len(options)):
+                for j in range(i + 1, len(options)):
+                    if options[i] and options[j]:
+                        pair_key = self._make_combo_pair_key(options[i], options[j])
+                        candidate_pairs.append((pair_key, i))
+
+        if not candidate_pairs:
+            return 0
+
+        if top5:
+            best_top_click = -1
+            best_rank = len(top5)
+            best_pair_name = ""
+            for pair_key, click_idx in candidate_pairs:
+                if pair_key in top5:
+                    rank = top5.index(pair_key)
+                    if rank < best_rank:
+                        best_rank = rank
+                        best_top_click = click_idx
+                        best_pair_name = pair_key
+            if best_top_click != -1:
+                print(f"[ТОП-5 СЛИЯНИЕ] Собираем пару #{best_rank + 1}: {best_pair_name} (клик слот {best_top_click})")
+                return best_top_click
+
+        best_click_idx = candidate_pairs[0][1]
+        best_pair_name = candidate_pairs[0][0]
+        min_picks = float("inf")
+
+        for pair_key, click_idx in candidate_pairs:
+            picks = cat_dict.get(pair_key, {}).get("picks", 0)
+            if picks < min_picks:
+                min_picks = picks
+                best_click_idx = click_idx
+                best_pair_name = pair_key
+
+        if min_picks == 0:
+            print(f"[НОВОЕ СЛИЯНИЕ] Пробуем новую пару: {best_pair_name} (клик слот {best_click_idx})")
+        else:
+            print(f"[СЛИЯНИЕ ПО PICKS] Пара {best_pair_name} (picks={min_picks}, клик слот {best_click_idx})")
+        return best_click_idx
+
+    def choose_card_index(self, options: list[str]) -> int:
+        if not options:
+            return 0
+
+        if options[0].startswith("combo:"):
+            return self._choose_combo_pair_index(options)
+
+        category = self._get_category(options[0])
+        cat_dict = self.stats.setdefault(category, {})
+        top5 = self._get_top5_for_category(category)
+
+        # 1. Приоритет №1: проверенный Топ-5 в текущей категории
+        if top5:
+            best_top_idx = -1
+            best_rank = len(top5)
+            for idx, card_id in enumerate(options):
+                if card_id in top5:
+                    rank = top5.index(card_id)
+                    if rank < best_rank:
+                        best_rank = rank
+                        best_top_idx = idx
+
+            if best_top_idx != -1:
+                chosen_id = options[best_top_idx]
+                print(f"[ТОП-5 | {category.upper()}] Выбираем #{best_rank + 1}: {chosen_id} (слот {best_top_idx})")
+                return best_top_idx
+
+        # 2. Приоритет №2: наименьшее количество 'picks'
+        best_idx = 0
+        min_picks = float("inf")
+
+        for idx, card_id in enumerate(options):
+            if not card_id:
+                continue
+            picks = cat_dict.get(card_id, {}).get("picks", 0)
+            if picks < min_picks:
+                min_picks = picks
+                best_idx = idx
+
+        chosen_id = options[best_idx]
+        if min_picks == 0:
+            print(f"[НОВОЕ | {category.upper()}] Пробуем впервые: {chosen_id} (слот {best_idx})")
+        else:
+            print(f"[ПО PICKS | {category.upper()}] Вариант {chosen_id} (picks={min_picks}, слот {best_idx})")
+        return best_idx
+
+    def on_card_picked(self, card_id: str, current_episode_reward: float = 0.0) -> float:
+        """
+        Сразу увеличивает picks, записывает текущий счёт забега в total_reward/avg_reward
+        и сохраняет card_stats.json.
+        """
+        if not self._is_valid_card_id(card_id):
+            return 0.0
+
+        category = self._get_category(card_id)
+        cat_dict = self.stats.setdefault(category, {})
+        top5 = self._get_top5_for_category(category)
+
+        instant_bonus = 0.0
+        if card_id in top5:
+            rank = top5.index(card_id)
+            instant_bonus = 3.0 - (rank * 0.35)
+            print(f"[БОНУС ТОП-5 | {category.upper()}] #{rank + 1}: {card_id} (+{instant_bonus:.2f} к награде)")
+
+        entry = cat_dict.setdefault(card_id, {"picks": 0, "total_reward": 0.0, "avg_reward": 0.0})
+        entry["picks"] += 1
+        entry["total_reward"] += float(current_episode_reward)
+        entry["avg_reward"] = entry["total_reward"] / max(entry["picks"], 1)
+        self.save()
+        return instant_bonus
+
+    def record_episode_result(self, picked_cards_rewards: dict[str, float], net_episode_reward: float):
+        """
+        В конце забега доначисляет оставшийся прирост награды (net_episode_reward - уже записанное при выборе)
+        и пересчитывает avg_reward.
+        """
+        if not picked_cards_rewards:
+            return
+
+        updated_count = 0
+        for card_id, recorded_at_pick in picked_cards_rewards.items():
+            if not self._is_valid_card_id(card_id):
+                continue
+            category = self._get_category(card_id)
+            cat_dict = self.stats.setdefault(category, {})
+            entry = cat_dict.setdefault(card_id, {"picks": 1, "total_reward": 0.0, "avg_reward": 0.0})
+
+            delta_reward = float(net_episode_reward) - float(recorded_at_pick)
+            entry["total_reward"] += delta_reward
+            entry["avg_reward"] = entry["total_reward"] / max(entry["picks"], 1)
+            updated_count += 1
+
+        self.save()
+        print(f"[ОЦЕНКА БИЛДА] Забег завершён (счёт: {net_episode_reward:+.1f}). Обновлено записей: {updated_count}")
+
+    def get_build_rating_norm(self, picked_cards: list[str]) -> float:
+        if not picked_cards:
+            return 0.0
+        scores = []
+        for cid in picked_cards:
+            cat = self._get_category(cid)
+            if cid in self.stats.get(cat, {}):
+                scores.append(self.stats[cat][cid]["avg_reward"])
+        if not scores:
+            return 0.0
+        return float(np.clip(np.mean(scores) / 100.0, -1.0, 1.0))
+
+def click_right_mouse_button():
+    """Нажимает и отпускает правую кнопку мыши через Windows API (отзыв шаров у Тактика)."""
+    MOUSEEVENTF_RIGHTDOWN = 0x0008
+    MOUSEEVENTF_RIGHTUP = 0x0010
+    ctypes.windll.user32.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+    time.sleep(0.05)
+    ctypes.windll.user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+    
 def get_game_client_rect():
     hwnd = user32.FindWindowW(None, "BALL x PIT")
     if not hwnd:
@@ -49,11 +293,16 @@ class BallXPitEnv(gym.Env):
         # [2] aim_x,  [3] aim_y  — вектор направления выстрела на 360°
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(4,), dtype=np.float32)
         
-        # 26 нормализованных признаков (включая 4 угрозы и вектор лучшего выстрела best_aim_vx, best_aim_vy)
-        self.observation_space = spaces.Box(low=-1.5, high=1.5, shape=(26,), dtype=np.float32)
-        
+        # 27 нормализованных признаков (добавлен рейтинг текущего билда)
+        self.observation_space = spaces.Box(low=-1.5, high=1.5, shape=(27,), dtype=np.float32)
+
         self.mmf = mmap.mmap(-1, 1024, tagname="BallXPitBotMem")
         self.raw_data = np.zeros(30, dtype=np.float32)
+
+        self.card_evaluator = CardEvaluator()
+        self.episode_picked_cards = {}
+        self.episode_net_reward = 0.0
+        self.last_seen_picked_name = ""
         
         self.last_hp = 100.0
         self.last_xp = 0.0
@@ -69,6 +318,14 @@ class BallXPitEnv(gym.Env):
         self.last_aim_vec = (0.0, 1.0)
         self.last_frozen_state = None
         self.frozen_ticks = 0
+
+        self.smooth_move_x = 0.0
+        self.smooth_move_y = 0.0
+        self.prev_move_x = 0.0
+        self.prev_move_y = 0.0
+
+        self.last_damage_time = time.time()
+        self.last_recall_time = 0.0
 
         self.human_mode = False
         self.bot_acting = False
@@ -188,6 +445,21 @@ class BallXPitEnv(gym.Env):
         except Exception:
             pass
         return self.raw_data.copy()
+        
+    def _read_cards_from_plugin(self):
+        try:
+            self.mmf.seek(128)
+            raw_bytes = self.mmf.read(360)
+            length = struct.unpack('<H', raw_bytes[:2])[0]
+            if 0 < length <= 358:
+                text = raw_bytes[2:2 + length].decode('utf-8', errors='ignore')
+                parts = text.split('|')
+                picked = parts[0].replace('picked:', '', 1) if parts else ""
+                options = [p for p in parts[1:] if p]
+                return picked, options
+        except Exception:
+            pass
+        return "", []
 
     def _normalize_obs(self, raw: np.ndarray) -> np.ndarray:
         hp_ratio = float(np.clip(raw.item(1) / max(raw.item(2), 1.0), 0.0, 1.0))
@@ -235,13 +507,15 @@ class BallXPitEnv(gym.Env):
         else:
             best_aim_vx, best_aim_vy = 0.0, 1.0
 
+        build_rating = self.card_evaluator.get_build_rating_norm(list(self.episode_picked_cards.keys()))
+
         return np.array((
             hp_ratio, xp_ratio, px_norm, py_norm,
             has_gem, gem_dir_x, gem_dir_y, gem_dist_norm,
             e1x, e1y, e2x, e2y, e3x, e3y,
             low_ex_norm, low_ey_norm,
             p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y,
-            best_aim_vx, best_aim_vy
+            best_aim_vx, best_aim_vy, build_rating
         ), dtype=np.float32)
 
     def _aim_by_vector(self, aim_x: float, aim_y: float, px: float, py: float, force_click: bool = False):
@@ -283,25 +557,34 @@ class BallXPitEnv(gym.Env):
         current_raw = self._read_raw_from_plugin()
         current_state_code = int(current_raw.item(0))
 
-        # Если игрок на базе или в главном меню — ставим бота на паузу
+        # Если игрок на базе или в главном меню — ждём возвращения в бой, не отдавая пустые шаги в PPO
         if current_state_code == 3:
             if not self.on_base:
                 self.on_base = True
                 self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
-                print("\n[ПАУЗА] Бот на паузе — вы находитесь на базе (или в меню).")
+                print("\n[ПАУЗА] Обучение и бот на паузе — вы находитесь на базе (или в меню).")
             self.frozen_ticks = 0
-            time.sleep(0.15)
-            return self._normalize_obs(current_raw), 0.0, False, False, info
-        elif self.on_base:
-            self.on_base = False
-            print("\n[СТАРТ] Вы вернулись в бой — бот возобновил работу!")
+
+            while current_state_code == 3:
+                if keyboard.is_pressed('f12'):
+                    break
+                time.sleep(0.2)
+                current_raw = self._read_raw_from_plugin()
+                current_state_code = int(current_raw.item(0))
+
+            if current_state_code != 3:
+                self.on_base = False
+                self.last_damage_time = time.time()
+                print("\n[СТАРТ] Вы вернулись в бой — обучение и бот возобновили работу!")
 
         act_arr = np.asarray(action, dtype=np.float32).flatten()
         move_x = float(np.clip(act_arr[0], -1.0, 1.0))
         move_y = float(np.clip(act_arr[1], -1.0, 1.0))
         aim_x = float(np.clip(act_arr[2], -1.0, 1.0))
         aim_y = float(np.clip(act_arr[3], -1.0, 1.0))
-
+        
+        card_pick_bonus = 0.0
+        
         if self.human_mode:
             recorded_action = self._get_human_action()
             info["human_action"] = recorded_action
@@ -314,13 +597,34 @@ class BallXPitEnv(gym.Env):
                 aim_x = float(actual_override[2])
                 aim_y = float(actual_override[3])
 
+            if actual_override is None:
+                alpha = 0.45
+                self.smooth_move_x = alpha * move_x + (1.0 - alpha) * self.smooth_move_x
+                self.smooth_move_y = alpha * move_y + (1.0 - alpha) * self.smooth_move_y
+                move_x = self.smooth_move_x
+                move_y = self.smooth_move_y
+            else:
+                self.smooth_move_x = move_x
+                self.smooth_move_y = move_y
+
             # Нормализуем вектор движения, если длина > 1
             m_len = math.hypot(move_x, move_y)
             if m_len > 1.0:
                 move_x /= m_len
                 move_y /= m_len
 
-            ui_btn_to_press = (int(abs(move_x * 10 + move_y * 3)) % 4) if current_state_code == 1 else -1
+            card_pick_bonus = 0.0
+            picked_name, card_options = self._read_cards_from_plugin()
+            if picked_name and picked_name != self.last_seen_picked_name:
+                self.last_seen_picked_name = picked_name
+                if picked_name not in self.episode_picked_cards:
+                    self.episode_picked_cards[picked_name] = self.episode_net_reward
+                card_pick_bonus = self.card_evaluator.on_card_picked(picked_name, self.episode_net_reward)
+
+            if current_state_code == 1:
+                ui_btn_to_press = self.card_evaluator.choose_card_index(card_options) if card_options else 0
+            else:
+                ui_btn_to_press = -1
 
             self._send_to_plugin(
                 active=True,
@@ -397,17 +701,18 @@ class BallXPitEnv(gym.Env):
             self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
             time_survival_bonus = min(self.survival_steps * 0.03, 30.0)
             reward = -10.0 + time_survival_bonus
+            self.card_evaluator.record_episode_result(self.episode_picked_cards, self.episode_net_reward + reward)
             terminated = True
             return obs, reward, terminated, truncated, info
 
         if state_code == 0:
             self.survival_steps += 1
             if self.in_menu:
-                # Базовая награда за выход в бой + бонус, если управился быстро (< 10 тиков)
                 fast_menu_bonus = 1.0 if self.steps_in_menu <= 10 else 0.0
                 reward += 5.0 + fast_menu_bonus
                 self.in_menu = False
                 self.steps_in_menu = 0
+                self.last_damage_time = time.time()
                 self.last_hp = cur_hp
                 self.last_xp = cur_xp
                 self.last_enemy_count = enemy_count
@@ -415,13 +720,29 @@ class BallXPitEnv(gym.Env):
                 self.last_gem_dist = None
             else:
                 reward += min(0.08 + (self.survival_steps * 0.0002), 0.35)
-                
-                # Награда за совпадение направления выстрела с оптимальным вектором
+
+                jerk = math.hypot(move_x - self.prev_move_x, move_y - self.prev_move_y)
+                if jerk > 0.6:
+                    reward -= 0.08 * (jerk - 0.6)
+                self.prev_move_x = move_x
+                self.prev_move_y = move_y
+
+                # Награда за совпадение направления выстрела с оптимальным вектором (косинусное сходство)
                 aim_len = math.hypot(aim_x, aim_y)
                 if aim_len > 0.05:
                     cos_sim = (aim_x / aim_len) * best_aim_vx + (aim_y / aim_len) * best_aim_vy
                     if cos_sim > 0.85:
                         reward += 0.14 * cos_sim
+
+                if enemy_count < self.last_enemy_count or cur_xp > self.last_xp:
+                    self.last_damage_time = time.time()
+
+                now = time.time()
+                if enemy_count > 0 and (now - self.last_damage_time) >= 10.0 and (now - self.last_recall_time) >= 5.0:
+                    print("\n[ТАКТИК] 10 секунд без урона по врагам — нажимаем ПКМ для отзыва шаров!")
+                    click_right_mouse_button()
+                    self.last_recall_time = now
+                    self.last_damage_time = now
 
                 if enemy_count < self.last_enemy_count:
                     killed = self.last_enemy_count - enemy_count
@@ -486,6 +807,9 @@ class BallXPitEnv(gym.Env):
                     reward -= 10.0
                     truncated = True
 
+        self.episode_net_reward += reward
+        reward += card_pick_bonus
+        self.episode_net_reward += reward
         return obs, reward, terminated, truncated, info
 
     def reset(self, seed=None, options=None):
@@ -499,11 +823,34 @@ class BallXPitEnv(gym.Env):
         self.last_frozen_state = None
         self.frozen_ticks = 0
 
-        # Не отправляем никаких кликов при сбросе среды, чтобы не нажать кнопки на базе
+        self.smooth_move_x = 0.0
+        self.smooth_move_y = 0.0
+        self.prev_move_x = 0.0
+        self.prev_move_y = 0.0
+
+        self.last_damage_time = time.time()
+        self.last_recall_time = 0.0
+
+        self.episode_picked_cards = {}
+        self.episode_net_reward = 0.0
+
+        # Отключаем перехват управления и ждём, пока игрок не выйдет с базы в новый бой
         self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
         time.sleep(0.2)
 
         raw = self._read_raw_from_plugin()
+        if int(raw.item(0)) == 3:
+            self.on_base = True
+            print("\n[ПАУЗА] Ожидание старта нового забега с базы...")
+            while int(raw.item(0)) == 3:
+                if keyboard.is_pressed('f12'):
+                    break
+                time.sleep(0.2)
+                raw = self._read_raw_from_plugin()
+            if int(raw.item(0)) != 3:
+                self.on_base = False
+                print("\n[СТАРТ] Новый забег начался — обучение и бот возобновили работу!")
+
         self.last_hp = float(raw.item(1))
         self.last_xp = float(raw.item(3))
         self.last_enemy_count = int(raw.item(16))
