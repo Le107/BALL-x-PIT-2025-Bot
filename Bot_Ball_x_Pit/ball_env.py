@@ -76,7 +76,7 @@ class CardEvaluator:
             pass
 
     def _get_top5_for_category(self, category: str) -> list[str]:
-        """Возвращает топ-5 проверенных (picks >= 2) сильных вариантов строго внутри указанной категории."""
+        """Возвращает топ-3 проверенных (picks >= 2) сильных вариантов строго внутри указанной категории."""
         cat_dict = self.stats.get(category, {})
         tested = [
             (card_id, data.get("avg_reward", 0.0))
@@ -84,7 +84,7 @@ class CardEvaluator:
             if data.get("picks", 0) >= 2 and data.get("avg_reward", 0.0) > 0.0
         ]
         tested.sort(key=lambda x: x[1], reverse=True)
-        return [card_id for card_id, _ in tested[:5]]
+        return [card_id for card_id, _ in tested[:3]]
 
     def _make_combo_pair_key(self, ball_a: str, ball_b: str) -> str:
         clean_a = ball_a.replace("combo:", "").replace("[sel]", "")
@@ -131,7 +131,7 @@ class CardEvaluator:
                         best_top_click = click_idx
                         best_pair_name = pair_key
             if best_top_click != -1:
-                print(f"[ТОП-5 СЛИЯНИЕ] Собираем пару #{best_rank + 1}: {best_pair_name} (клик слот {best_top_click})")
+                print(f"[ТОП-3 СЛИЯНИЕ] Собираем пару #{best_rank + 1}: {best_pair_name} (клик слот {best_top_click})")
                 return best_top_click
 
         best_click_idx = candidate_pairs[0][1]
@@ -175,7 +175,7 @@ class CardEvaluator:
 
             if best_top_idx != -1:
                 chosen_id = options[best_top_idx]
-                print(f"[ТОП-5 | {category.upper()}] Выбираем #{best_rank + 1}: {chosen_id} (слот {best_top_idx})")
+                print(f"[ТОП-3 | {category.upper()}] Выбираем #{best_rank + 1}: {chosen_id} (слот {best_top_idx})")
                 return best_top_idx
 
         # 2. Приоритет №2: наименьшее количество 'picks'
@@ -213,7 +213,7 @@ class CardEvaluator:
         if card_id in top5:
             rank = top5.index(card_id)
             instant_bonus = 3.0 - (rank * 0.35)
-            print(f"[БОНУС ТОП-5 | {category.upper()}] #{rank + 1}: {card_id} (+{instant_bonus:.2f} к награде)")
+            print(f"[БОНУС ТОП-3 | {category.upper()}] #{rank + 1}: {card_id} (+{instant_bonus:.2f} к награде)")
 
         entry = cat_dict.setdefault(card_id, {"picks": 0, "total_reward": 0.0, "avg_reward": 0.0})
         entry["picks"] += 1
