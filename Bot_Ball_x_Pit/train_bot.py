@@ -37,9 +37,6 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
 
     px_norm = float(latest.item(2))
     py_norm = float(latest.item(3))
-    low_ey_norm = float(latest.item(15))
-    dynamic_ceiling_y = min(0.15, low_ey_norm - 0.10) if low_ey_norm < 0.95 else 0.15
-    dynamic_ceiling_y = max(dynamic_ceiling_y, -0.90)
     has_gem = float(latest.item(4)) > 0.5
     gem_dir_x = float(latest.item(5))
     gem_dir_y = float(latest.item(6))
@@ -93,9 +90,6 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
     if in_danger:
         goal_vx *= 0.20
         goal_vy *= 0.20
-        
-    if py_norm > dynamic_ceiling_y:
-        goal_vy = -1.0
 
     # 2. Плавный выбор лучшего вектора движения из 17 кандидатов
     best_dx, best_dy = 0.0, 0.0
@@ -106,8 +100,8 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
         next_x = px_norm + dx * step_sim
         next_y = py_norm + dy * step_sim
 
-        # Не даём автопилоту заходить выше потолка (линии самого нижнего врага)
-        if next_x < -0.96 or next_x > 0.96 or next_y > dynamic_ceiling_y or next_y < -0.98:
+        # Ограничиваем движение только границами самой арены
+        if next_x < -0.96 or next_x > 0.96 or next_y > 0.96 or next_y < -0.98:
             continue
 
         score = (dx * goal_vx + dy * goal_vy) * 1.5

@@ -519,12 +519,19 @@ class BallXPitEnv(gym.Env):
         ), dtype=np.float32)
 
     def _aim_by_vector(self, aim_x: float, aim_y: float, px: float, py: float, force_click: bool = False):
-        """Наводит прицел по непрерывному вектору (aim_x, aim_y) на 360° относительно позиции игрока (px, py)"""
+        """Наводит прицел по вектору (aim_x, aim_y) в рабочем верхнем секторе (выше пунктирной линии)"""
         vec_len = math.hypot(aim_x, aim_y)
         if vec_len < 0.05:
             dir_x, dir_y = 0.0, 1.0
         else:
             dir_x, dir_y = aim_x / vec_len, aim_y / vec_len
+
+        # Зажимаем минимальный угол выстрела (sin(11.5°) ≈ 0.20), ниже которого игра не стреляет
+        min_aim_y = 0.20
+        if dir_y < min_aim_y:
+            sign_x = 1.0 if dir_x >= 0.0 else -1.0
+            dir_x = sign_x * math.sqrt(1.0 - min_aim_y * min_aim_y)
+            dir_y = min_aim_y
 
         self.aim_tick += 1
         cos_diff = dir_x * self.last_aim_vec[0] + dir_y * self.last_aim_vec[1]
@@ -680,6 +687,7 @@ class BallXPitEnv(gym.Env):
         max_hp = max(float(raw.item(2)), 1.0)
         cur_xp = float(raw.item(3))
         cur_xp = float(raw.item(3))
+        py_cur = float(raw.item(6))
         has_gem = float(raw.item(7)) > 0.5
         gem_dx = float(raw.item(8))
         gem_dy = float(raw.item(9))
@@ -748,6 +756,12 @@ class BallXPitEnv(gym.Env):
                     killed = self.last_enemy_count - enemy_count
                     reward += 1.0 * min(killed, 4)
                 self.last_enemy_count = enemy_count
+
+                # Штраф, если хотя бы один враг опустился ниже героя (у героя за спиной)
+                enemy_below_player = (enemy_count > 0 and lowest_enemy_y < py_cur)
+                if enemy_below_player:
+                    depth_below = min((py_cur - lowest_enemy_y) / 10.0, 1.0)
+                    reward -= (0.30 + 0.50 * depth_below)
 
                 # Зеркальный контроль поля: штраф, если враг ниже середины, и бонус, если все враги высоко
                 enemy_past_midfield = (lowest_enemy_y < 0.0)
