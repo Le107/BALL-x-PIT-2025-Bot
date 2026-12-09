@@ -1305,11 +1305,11 @@ namespace BallXPitBotPlugin
                         }
                     }
 
-                    // Перебираем 79 направлений в допустимом секторе [12° .. 168°] с шагом 2° + прямой выстрел (если цель выше мин. угла)
-                    for (int i = 0; i <= 79; i++)
+                    // Перебираем 157 направлений в допустимом секторе [12° .. 168°] с шагом 1° + прямой выстрел (если цель выше мин. угла)
+                    for (int i = 0; i <= 157; i++)
                     {
                         Vector2 origDir;
-                        if (i == 79)
+                        if (i == 157)
                         {
                             Vector2 toTarget = new Vector2(targetEnemy.x - px, targetEnemy.y - py);
                             if (toTarget.sqrMagnitude < 0.001f) continue;
@@ -1319,7 +1319,7 @@ namespace BallXPitBotPlugin
                         }
                         else
                         {
-                            float deg = 12f + (i * 2f);
+                            float deg = 12f + i;
                             float rad = deg * Mathf.Deg2Rad;
                             origDir = new Vector2(Mathf.Cos(rad), Mathf.Sin(rad));
                         }
