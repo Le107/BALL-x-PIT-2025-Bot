@@ -54,7 +54,6 @@ namespace BallXPitBotPlugin
 		private bool _movingUpToFive = false;
 		private bool _returningToBase = false;
         private float _arenaHalfWidth = 4.50f;
-		private float _lowestEnemyY = 99f;
         private float _lastCmdTimestamp = -1f;
         private float _lastCmdTime = 0f;
         private float _nextAutoUiTime = 0f;
@@ -461,30 +460,12 @@ namespace BallXPitBotPlugin
             {
                 if (Player.I != null)
                 {
-                   if (_botActive)
+                    if (_botActive)
                     {
-                        float safeMoveY = _cmdMoveY;
-                        float py = Player.I.transform.position.y;
-
-                        // Жёсткий потолок: если на арене есть враги (_lowestEnemyY < 50f),
-                        // не даём герою подниматься выше (_lowestEnemyY - 1.0f)
-                        if (_lowestEnemyY < 50f)
-                        {
-                            float maxAllowedY = Mathf.Max(_lowestEnemyY - 1.0f, -9.2f);
-                            if (py >= maxAllowedY && safeMoveY > 0f)
-                            {
-                                safeMoveY = 0f; // Блокируем движение вверх
-                            }
-                            if (py > maxAllowedY + 0.25f)
-                            {
-                                safeMoveY = -0.85f; // Принудительно отводим героя назад вниз
-                            }
-                        }
-
                         Player.I.IsOverridingInput = true;
                         Player.I.InputXOverride = _cmdMoveX;
-                        Player.I.InputYOverride = safeMoveY;
-						_wasOverriding = true;						
+                        Player.I.InputYOverride = _cmdMoveY;
+                        _wasOverriding = true;
                     }
                     else if (_wasOverriding)
                     {
@@ -980,9 +961,7 @@ namespace BallXPitBotPlugin
                         lowestEnemyX = ep.x;
                     }
                 }
-				
-				_lowestEnemyY = lowestEnemyY;
-				
+								
                 int enemyCount = _enemyPositions.Count;
                 _enemyPositions.Sort((a, b) =>
                 {
@@ -1284,10 +1263,12 @@ namespace BallXPitBotPlugin
                 int minCol = (_arenaHalfWidth > 6.5f) ? 0 : ((_arenaHalfWidth > 5.2f) ? 1 : 2);
                 int maxCol = 10 - minCol;
 
-                // 4. Векторное прицеливание на 360° (шаг 4° + прямой выстрел в опасного врага)
+                // 4. Векторное прицеливание в реальном верхнем секторе игры (от 12° до 168°, шаг 2°)
+                // Игра физически не позволяет стрелять ниже пунктирной линии (minDirY ~ 0.20f)
                 float bestAimVx = 0f;
                 float bestAimVy = 1f;
                 float bestAimScore = -9999f;
+                const float minShootDirY = 0.20f; // Минимальный синус угла (~11.5° вверх от горизонтали)
 
                 if (_enemyPositions.Count > 0)
                 {
@@ -1296,17 +1277,17 @@ namespace BallXPitBotPlugin
                     float wallTop = 10.2f;
                     float wallBottom = -9.6f;
 
-                    // Находим самого опасного врага:
-                    // 1) Приоритет №1 — враг, который зашёл герою за спину (ep.y < py - 0.3f)
-                    // 2) Приоритет №2 — враг в критической близости (< 2.5 юнита)
-                    // 3) Приоритет №3 — самый нижний враг на арене
+                    // Приоритеты целей:
+                    // 1) Враг, оказавшийся ниже героя (поражается только рикошетом сверху/сбоку)
+                    // 2) Враг в критической близости (< 2.5 юнита)
+                    // 3) Самый нижний враг на арене
                     Vector2 targetEnemy = new Vector2(lowestEnemyX, lowestEnemyY);
                     bool hasEnemyBehind = false;
                     float worstBehindY = 99f;
 
                     foreach (var ep in _enemyPositions)
                     {
-                        if (ep.y < py - 0.3f && ep.y < worstBehindY)
+                        if (ep.y < py - 0.1f && ep.y < worstBehindY)
                         {
                             worstBehindY = ep.y;
                             targetEnemy = ep;
@@ -1324,30 +1305,35 @@ namespace BallXPitBotPlugin
                         }
                     }
 
-                    // Проверяем 90 направлений по кругу (360°) + точное направление на приоритетного врага
-                    for (int i = 0; i <= 90; i++)
+                    // Перебираем 79 направлений в допустимом секторе [12° .. 168°] с шагом 2° + прямой выстрел (если цель выше мин. угла)
+                    for (int i = 0; i <= 79; i++)
                     {
-                        Vector2 dir;
-                        if (i == 90)
+                        Vector2 origDir;
+                        if (i == 79)
                         {
                             Vector2 toTarget = new Vector2(targetEnemy.x - px, targetEnemy.y - py);
                             if (toTarget.sqrMagnitude < 0.001f) continue;
-                            dir = toTarget.normalized;
+                            origDir = toTarget.normalized;
+                            // Если прямой выстрел в цель ниже минимального угла игры — пропускаем его, ищем только рикошеты
+                            if (origDir.y < minShootDirY) continue;
                         }
                         else
                         {
-                            float rad = (i * 4f) * Mathf.Deg2Rad;
-                            dir = new Vector2(Mathf.Cos(rad), Mathf.Sin(rad));
+                            float deg = 12f + (i * 2f);
+                            float rad = deg * Mathf.Deg2Rad;
+                            origDir = new Vector2(Mathf.Cos(rad), Mathf.Sin(rad));
                         }
 
+                        Vector2 dir = origDir;
                         Vector2 curPos = new Vector2(px, py);
-                        bool hitPriorityFirst = false;
+                        bool hitPriority = false;
                         float minDistToPrioritySq = 9999f;
                         float crowdScore = 0f;
                         int bounces = 0;
-                        float stepDist = 0.55f;
+                        float stepDist = 0.50f;
 
-                        for (int step = 1; step <= 44; step++)
+                        // Для рикошета по нижним врагам увеличиваем дистанцию трассировки (до 60 шагов и 6 отскоков)
+                        for (int step = 1; step <= 60; step++)
                         {
                             curPos += dir * stepDist;
 
@@ -1377,7 +1363,7 @@ namespace BallXPitBotPlugin
                                 bounces++;
                             }
 
-                            if (bounces > 5) break;
+                            if (bounces > 6) break;
 
                             float dPrioSq = (curPos.x - targetEnemy.x) * (curPos.x - targetEnemy.x) +
                                             (curPos.y - targetEnemy.y) * (curPos.y - targetEnemy.y);
@@ -1385,7 +1371,7 @@ namespace BallXPitBotPlugin
                                 minDistToPrioritySq = dPrioSq;
 
                             if (dPrioSq < 1.35f)
-                                hitPriorityFirst = true;
+                                hitPriority = true;
 
                             foreach (var ep in _enemyPositions)
                             {
@@ -1397,28 +1383,24 @@ namespace BallXPitBotPlugin
                             }
                         }
 
-                        // Небольшой бонус за выстрелы вверх при равных условиях, но свободный огонь на 360° при угрозе
-                        float totalScore = hitPriorityFirst
+                        float totalScore = hitPriority
                             ? (1000f + crowdScore)
                             : (-minDistToPrioritySq + crowdScore * 0.12f);
 
                         if (totalScore > bestAimScore)
                         {
                             bestAimScore = totalScore;
-                            // Сохраняем исходное направление выстрела (до рикошетов)
-                            if (i == 90)
-                            {
-                                Vector2 orig = new Vector2(targetEnemy.x - px, targetEnemy.y - py).normalized;
-                                bestAimVx = orig.x;
-                                bestAimVy = orig.y;
-                            }
-                            else
-                            {
-                                float rad = (i * 4f) * Mathf.Deg2Rad;
-                                bestAimVx = Mathf.Cos(rad);
-                                bestAimVy = Mathf.Sin(rad);
-                            }
+                            bestAimVx = origDir.x;
+                            bestAimVy = origDir.y;
                         }
+                    }
+
+                    // Гарантируем, что итоговый вектор никогда не опустится ниже пунктирной линии
+                    if (bestAimVy < minShootDirY)
+                    {
+                        float signX = (bestAimVx >= 0f) ? 1f : -1f;
+                        bestAimVx = signX * Mathf.Sqrt(1f - minShootDirY * minShootDirY);
+                        bestAimVy = minShootDirY;
                     }
                 }
 
