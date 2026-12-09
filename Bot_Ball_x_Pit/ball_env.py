@@ -151,23 +151,24 @@ class CardEvaluator:
             print(f"[СЛИЯНИЕ ПО PICKS] Пара {best_pair_name} (picks={min_picks}, клик слот {best_click_idx})")
         return best_click_idx
 
-    def choose_card_index(self, options: list[str]) -> int:
+    def choose_card_index(self, options: list[str], picked_in_run=None) -> int:
         if not options:
             return 0
 
         if options[0].startswith("combo:"):
             return self._choose_combo_pair_index(options)
 
+        picked_set = set(picked_in_run) if picked_in_run else set()
         category = self._get_category(options[0])
         cat_dict = self.stats.setdefault(category, {})
         top5 = self._get_top5_for_category(category)
 
-        # 1. Приоритет №1: проверенный Топ-5 в текущей категории
+        # 1. Приоритет №1: проверенный Топ-5, который ЕЩЁ НЕ БРАЛИ в этом забеге
         if top5:
             best_top_idx = -1
             best_rank = len(top5)
             for idx, card_id in enumerate(options):
-                if card_id in top5:
+                if card_id in top5 and card_id not in picked_set:
                     rank = top5.index(card_id)
                     if rank < best_rank:
                         best_rank = rank
@@ -178,24 +179,42 @@ class CardEvaluator:
                 print(f"[ТОП-5 | {category.upper()}] Выбираем #{best_rank + 1}: {chosen_id} (слот {best_top_idx})")
                 return best_top_idx
 
-        # 2. Приоритет №2: наименьшее количество 'picks'
-        best_idx = 0
+        # 2. Приоритет №2: наименьшее количество 'picks' среди ещё не взятых в этом забеге
+        best_idx = -1
         min_picks = float("inf")
 
         for idx, card_id in enumerate(options):
-            if not card_id:
+            if not card_id or card_id in picked_set:
                 continue
             picks = cat_dict.get(card_id, {}).get("picks", 0)
             if picks < min_picks:
                 min_picks = picks
                 best_idx = idx
 
-        chosen_id = options[best_idx]
-        if min_picks == 0:
-            print(f"[НОВОЕ | {category.upper()}] Пробуем впервые: {chosen_id} (слот {best_idx})")
-        else:
-            print(f"[ПО PICKS | {category.upper()}] Вариант {chosen_id} (picks={min_picks}, слот {best_idx})")
-        return best_idx
+        if best_idx != -1:
+            chosen_id = options[best_idx]
+            if min_picks == 0:
+                print(f"[НОВОЕ | {category.upper()}] Пробуем впервые: {chosen_id} (слот {best_idx})")
+            else:
+                print(f"[ПО PICKS | {category.upper()}] Вариант {chosen_id} (picks={min_picks}, слот {best_idx})")
+            return best_idx
+
+        # 3. Запасной вариант (если все предложенные карты уже брались в этом забеге): берём лучшую из Топ-5 или первую доступную
+        if top5:
+            best_fallback_idx = -1
+            best_rank = len(top5)
+            for idx, card_id in enumerate(options):
+                if card_id in top5:
+                    rank = top5.index(card_id)
+                    if rank < best_rank:
+                        best_rank = rank
+                        best_fallback_idx = idx
+            if best_fallback_idx != -1:
+                chosen_id = options[best_fallback_idx]
+                print(f"[ПОВТОР ТОП-5 | {category.upper()}] Нет новых вариантов, берём #{best_rank + 1}: {chosen_id} (слот {best_fallback_idx})")
+                return best_fallback_idx
+
+        return 0
 
     def on_card_picked(self, card_id: str, current_episode_reward: float = 0.0) -> float:
         """
@@ -629,7 +648,10 @@ class BallXPitEnv(gym.Env):
                 card_pick_bonus = self.card_evaluator.on_card_picked(picked_name, self.episode_net_reward)
 
             if current_state_code == 1:
-                ui_btn_to_press = self.card_evaluator.choose_card_index(card_options) if card_options else 0
+                ui_btn_to_press = (
+                    self.card_evaluator.choose_card_index(card_options, self.episode_picked_cards)
+                    if card_options else 0
+                )
             else:
                 ui_btn_to_press = -1
 
