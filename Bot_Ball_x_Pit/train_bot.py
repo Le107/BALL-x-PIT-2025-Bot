@@ -275,7 +275,7 @@ checkpoint_callback = CheckpointCallback(
     name_prefix="ball_x_pit_vec360"
 )
 stop_callback = StopOnKeyCallback(stop_key="f12")
-cyclic_callback = CyclicGuidanceCallback(cycle_duration=60.0, start_ratio=1.0, end_ratio=0.0, decay_steps=150000)
+cyclic_callback = CyclicGuidanceCallback(cycle_duration=60.0, start_ratio=0.8, end_ratio=0.2, decay_steps=150000)
 callbacks = CallbackList([checkpoint_callback, stop_callback, cyclic_callback])
 
 model = None
