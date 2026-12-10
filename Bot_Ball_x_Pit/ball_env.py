@@ -4,7 +4,6 @@ import mmap
 import ctypes
 import struct
 import ctypes
-import random
 from ctypes import wintypes
 import numpy as np
 import pydirectinput
@@ -27,15 +26,6 @@ STATE_STRUCT = struct.Struct('<30f')
 CMD_STRUCT = struct.Struct('<6f')
 
 class CardEvaluator:
-    def __init__(self, filepath="models/card_stats.json"):
-        self.filepath = filepath
-        self.stats = {
-            "upgrades": {},
-            "evolutions": {},
-            "combos": {}
-        }
-        self.load()
-
     RESOURCE_CARDS = {
         "icon_gold_bag",
         "icon_wheat_pile",
@@ -43,12 +33,15 @@ class CardEvaluator:
         "icon_stone_pile",
     }
 
-    def _get_category(self, card_id: str) -> str:
-        if card_id.startswith("evo:"):
-            return "evolutions"
-        if card_id.startswith("combo:"):
-            return "combos"
-        return "upgrades"
+    def __init__(self, filepath="models/card_stats.json"):
+        self.filepath = filepath
+        self.stats = {
+            "upgrades": {},
+            "evolutions": {},
+            "combos": {},
+            "resources": {}
+        }
+        self.load()
 
     def _is_resource_card(self, card_id: str) -> bool:
         if not card_id:
@@ -56,13 +49,20 @@ class CardEvaluator:
         clean = card_id.replace("evo:", "").replace("combo:", "").replace("[sel]", "").strip()
         return clean in self.RESOURCE_CARDS or any(res in clean for res in self.RESOURCE_CARDS)
 
+    def _get_category(self, card_id: str) -> str:
+        if card_id.startswith("evo:"):
+            return "evolutions"
+        if card_id.startswith("combo:"):
+            return "combos"
+        if self._is_resource_card(card_id):
+            return "resources"
+        return "upgrades"
+
     def _is_valid_card_id(self, card_id: str) -> bool:
         if not card_id:
             return False
         clean = card_id.replace("evo:", "").replace("combo:", "").replace("[sel]", "").strip()
         if not clean or clean.startswith("LevelUpBtn") or clean.startswith("EvoSelectBtn") or clean.startswith("ComboSelectBtn"):
-            return False
-        if self._is_resource_card(clean):
             return False
         return True
 
@@ -72,8 +72,11 @@ class CardEvaluator:
                 with open(self.filepath, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if "upgrades" in data and "evolutions" in data and "combos" in data:
-                    for cat in ("upgrades", "evolutions", "combos"):
-                        self.stats[cat] = {k: v for k, v in data.get(cat, {}).items() if self._is_valid_card_id(k)}
+                    for cat in ("upgrades", "evolutions", "combos", "resources"):
+                        for k, v in data.get(cat, {}).items():
+                            if self._is_valid_card_id(k):
+                                real_cat = self._get_category(k)
+                                self.stats[real_cat][k] = v
                 else:
                     for cid, entry in data.items():
                         if self._is_valid_card_id(cid):
@@ -82,7 +85,7 @@ class CardEvaluator:
                 self._normalize_picks()
                 self.save()
             except Exception:
-                self.stats = {"upgrades": {}, "evolutions": {}, "combos": {}}
+                self.stats = {"upgrades": {}, "evolutions": {}, "combos": {}, "resources": {}}
 
     def save(self):
         try:
@@ -95,7 +98,7 @@ class CardEvaluator:
     def _normalize_picks(self):
         """Убавляет picks во всех категориях так, чтобы минимальное значение было равно 1 (если оно >= 2)."""
         changed = False
-        for cat in ("upgrades", "evolutions", "combos"):
+        for cat in ("upgrades", "evolutions", "combos", "resources"):
             cat_dict = self.stats.get(cat, {})
             if not cat_dict:
                 continue
@@ -205,17 +208,26 @@ class CardEvaluator:
         if options[0].startswith("combo:"):
             return self._choose_combo_pair_index(options)
 
-        # Проверяем, остались ли среди вариантов не-ресурсы (шары/пассивки)
         non_resource_indices = [
             idx for idx, cid in enumerate(options)
             if cid and not self._is_resource_card(cid)
         ]
 
-        # Если на экране только ресурсы (золото, пшеница, дерево, камень) — выбираем случайный вариант
+        # Если на экране только ресурсы — равномерно выбираем ресурс с наименьшим picks из блока "resources"
         if not non_resource_indices:
-            rand_idx = random.randrange(len(options))
-            print(f"[РЕСУРС | СЛУЧАЙНЫЙ ВЫБОР] {options[rand_idx]} (слот {rand_idx})")
-            return rand_idx
+            res_dict = self.stats.setdefault("resources", {})
+            best_res_idx = 0
+            min_res_picks = float("inf")
+            for idx, card_id in enumerate(options):
+                if not card_id:
+                    continue
+                picks = res_dict.get(card_id, {}).get("picks", 0)
+                if picks < min_res_picks:
+                    min_res_picks = picks
+                    best_res_idx = idx
+            chosen_res = options[best_res_idx]
+            print(f"[РЕСУРС ПО PICKS] {chosen_res} (picks={min_res_picks}, слот {best_res_idx})")
+            return best_res_idx
 
         picked_set = set(picked_in_run) if picked_in_run else set()
         category = self._get_category(options[non_resource_indices[0]])
@@ -260,7 +272,7 @@ class CardEvaluator:
                 print(f"[ПО PICKS | {category.upper()}] Вариант {chosen_id} (picks={min_picks}, слот {best_idx})")
             return best_idx
 
-        # 3. Запасной вариант среди не-ресурсов (если все предложенные боевые карты уже брались в этом забеге)
+        # 3. Запасной вариант среди не-ресурсов
         if top5:
             best_fallback_idx = -1
             best_rank = len(top5)
@@ -279,22 +291,19 @@ class CardEvaluator:
         return non_resource_indices[0]
 
     def on_card_picked(self, card_id: str, current_episode_reward: float = 0.0) -> float:
-        """
-        Сразу увеличивает picks, записывает текущий счёт забега в total_reward/avg_reward
-        и сохраняет card_stats.json.
-        """
         if not self._is_valid_card_id(card_id):
             return 0.0
 
         category = self._get_category(card_id)
         cat_dict = self.stats.setdefault(category, {})
-        top5 = self._get_top5_for_category(category)
 
         instant_bonus = 0.0
-        if card_id in top5:
-            rank = top5.index(card_id)
-            instant_bonus = 3.0 - (rank * 0.35)
-            print(f"[БОНУС ТОП-5 | {category.upper()}] #{rank + 1}: {card_id} (+{instant_bonus:.2f} к награде)")
+        if category != "resources":
+            top5 = self._get_top5_for_category(category)
+            if card_id in top5:
+                rank = top5.index(card_id)
+                instant_bonus = 3.0 - (rank * 0.35)
+                print(f"[БОНУС ТОП-5 | {category.upper()}] #{rank + 1}: {card_id} (+{instant_bonus:.2f} к награде)")
 
         entry = cat_dict.setdefault(card_id, {"picks": 0, "total_reward": 0.0, "avg_reward": 0.0})
         entry["picks"] += 1
@@ -334,6 +343,8 @@ class CardEvaluator:
         scores = []
         for cid in picked_cards:
             cat = self._get_category(cid)
+            if cat == "resources":
+                continue
             if cid in self.stats.get(cat, {}):
                 scores.append(self.stats[cat][cid]["avg_reward"])
         if not scores:
