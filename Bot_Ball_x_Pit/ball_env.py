@@ -4,6 +4,7 @@ import mmap
 import ctypes
 import struct
 import ctypes
+import random
 from ctypes import wintypes
 import numpy as np
 import pydirectinput
@@ -35,6 +36,13 @@ class CardEvaluator:
         }
         self.load()
 
+    RESOURCE_CARDS = {
+        "icon_gold_bag",
+        "icon_wheat_pile",
+        "icon_wood_pile",
+        "icon_stone_pile",
+    }
+
     def _get_category(self, card_id: str) -> str:
         if card_id.startswith("evo:"):
             return "evolutions"
@@ -42,11 +50,19 @@ class CardEvaluator:
             return "combos"
         return "upgrades"
 
+    def _is_resource_card(self, card_id: str) -> bool:
+        if not card_id:
+            return False
+        clean = card_id.replace("evo:", "").replace("combo:", "").replace("[sel]", "").strip()
+        return clean in self.RESOURCE_CARDS or any(res in clean for res in self.RESOURCE_CARDS)
+
     def _is_valid_card_id(self, card_id: str) -> bool:
         if not card_id:
             return False
         clean = card_id.replace("evo:", "").replace("combo:", "").replace("[sel]", "").strip()
         if not clean or clean.startswith("LevelUpBtn") or clean.startswith("EvoSelectBtn") or clean.startswith("ComboSelectBtn"):
+            return False
+        if self._is_resource_card(clean):
             return False
         return True
 
@@ -63,6 +79,7 @@ class CardEvaluator:
                         if self._is_valid_card_id(cid):
                             cat = self._get_category(cid)
                             self.stats[cat][cid] = entry
+                self._normalize_picks()
                 self.save()
             except Exception:
                 self.stats = {"upgrades": {}, "evolutions": {}, "combos": {}}
@@ -74,6 +91,36 @@ class CardEvaluator:
                 json.dump(self.stats, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
+            
+    def _normalize_picks(self):
+        """Убавляет picks во всех категориях так, чтобы минимальное значение было равно 1 (если оно >= 2)."""
+        changed = False
+        for cat in ("upgrades", "evolutions", "combos"):
+            cat_dict = self.stats.get(cat, {})
+            if not cat_dict:
+                continue
+
+            picks_list = [
+                data.get("picks", 0)
+                for data in cat_dict.values()
+                if data.get("picks", 0) > 0
+            ]
+            if not picks_list:
+                continue
+
+            min_picks = min(picks_list)
+            if min_picks >= 2:
+                shift = min_picks - 1
+                for data in cat_dict.values():
+                    old_picks = data.get("picks", 0)
+                    if old_picks > shift:
+                        avg = data.get("avg_reward", 0.0)
+                        new_picks = old_picks - shift
+                        data["picks"] = new_picks
+                        data["total_reward"] = avg * new_picks
+                changed = True
+                print(f"[НОРМАЛИЗАЦИЯ PICKS | {cat.upper()}] Убавлено на -{shift} (минимум теперь 1)")
+        return changed
 
     def _get_top5_for_category(self, category: str) -> list[str]:
         """Возвращает топ-5 проверенных (picks >= 2) сильных вариантов строго внутри указанной категории."""
@@ -158,16 +205,29 @@ class CardEvaluator:
         if options[0].startswith("combo:"):
             return self._choose_combo_pair_index(options)
 
+        # Проверяем, остались ли среди вариантов не-ресурсы (шары/пассивки)
+        non_resource_indices = [
+            idx for idx, cid in enumerate(options)
+            if cid and not self._is_resource_card(cid)
+        ]
+
+        # Если на экране только ресурсы (золото, пшеница, дерево, камень) — выбираем случайный вариант
+        if not non_resource_indices:
+            rand_idx = random.randrange(len(options))
+            print(f"[РЕСУРС | СЛУЧАЙНЫЙ ВЫБОР] {options[rand_idx]} (слот {rand_idx})")
+            return rand_idx
+
         picked_set = set(picked_in_run) if picked_in_run else set()
-        category = self._get_category(options[0])
+        category = self._get_category(options[non_resource_indices[0]])
         cat_dict = self.stats.setdefault(category, {})
         top5 = self._get_top5_for_category(category)
 
-        # 1. Приоритет №1: проверенный Топ-5, который ЕЩЁ НЕ БРАЛИ в этом забеге
+        # 1. Приоритет №1: проверенный Топ-5 (не ресурс), который ЕЩЁ НЕ БРАЛИ в этом забеге
         if top5:
             best_top_idx = -1
             best_rank = len(top5)
-            for idx, card_id in enumerate(options):
+            for idx in non_resource_indices:
+                card_id = options[idx]
                 if card_id in top5 and card_id not in picked_set:
                     rank = top5.index(card_id)
                     if rank < best_rank:
@@ -179,12 +239,13 @@ class CardEvaluator:
                 print(f"[ТОП-5 | {category.upper()}] Выбираем #{best_rank + 1}: {chosen_id} (слот {best_top_idx})")
                 return best_top_idx
 
-        # 2. Приоритет №2: наименьшее количество 'picks' среди ещё не взятых в этом забеге
+        # 2. Приоритет №2: наименьшее количество 'picks' среди не-ресурсов, ещё не взятых в этом забеге
         best_idx = -1
         min_picks = float("inf")
 
-        for idx, card_id in enumerate(options):
-            if not card_id or card_id in picked_set:
+        for idx in non_resource_indices:
+            card_id = options[idx]
+            if card_id in picked_set:
                 continue
             picks = cat_dict.get(card_id, {}).get("picks", 0)
             if picks < min_picks:
@@ -199,11 +260,12 @@ class CardEvaluator:
                 print(f"[ПО PICKS | {category.upper()}] Вариант {chosen_id} (picks={min_picks}, слот {best_idx})")
             return best_idx
 
-        # 3. Запасной вариант (если все предложенные карты уже брались в этом забеге): берём лучшую из Топ-5 или первую доступную
+        # 3. Запасной вариант среди не-ресурсов (если все предложенные боевые карты уже брались в этом забеге)
         if top5:
             best_fallback_idx = -1
             best_rank = len(top5)
-            for idx, card_id in enumerate(options):
+            for idx in non_resource_indices:
+                card_id = options[idx]
                 if card_id in top5:
                     rank = top5.index(card_id)
                     if rank < best_rank:
@@ -214,7 +276,7 @@ class CardEvaluator:
                 print(f"[ПОВТОР ТОП-5 | {category.upper()}] Нет новых вариантов, берём #{best_rank + 1}: {chosen_id} (слот {best_fallback_idx})")
                 return best_fallback_idx
 
-        return 0
+        return non_resource_indices[0]
 
     def on_card_picked(self, card_id: str, current_episode_reward: float = 0.0) -> float:
         """
@@ -262,6 +324,7 @@ class CardEvaluator:
             entry["avg_reward"] = entry["total_reward"] / max(entry["picks"], 1)
             updated_count += 1
 
+        self._normalize_picks()
         self.save()
         print(f"[ОЦЕНКА БИЛДА] Забег завершён (счёт: {net_episode_reward:+.1f}). Обновлено записей: {updated_count}")
 
@@ -309,7 +372,7 @@ class BallXPitEnv(gym.Env):
         
         # Непрерывное векторное управление (4 числа в диапазоне [-1.0 .. 1.0]):
         # [0] move_x, [1] move_y — вектор движения
-        # [2] aim_x,  [3] aim_y  — вектор направления выстрела на 360°
+        # [2] aim_x,  [3] aim_y  — вектор направления выстрела
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(4,), dtype=np.float32)
         
         # 27 нормализованных признаков (добавлен рейтинг текущего билда)
@@ -516,7 +579,7 @@ class BallXPitEnv(gym.Env):
         p3x, p3y = norm_vec(raw.item(24), raw.item(25))
         p4x, p4y = norm_vec(raw.item(26), raw.item(27))
 
-        # Нормализованный вектор лучшего выстрела (на 360°) от плагина
+        # Нормализованный вектор лучшего выстрела от плагина
         b_vx = float(raw.item(28))
         b_vy = float(raw.item(29))
         b_len = math.hypot(b_vx, b_vy)
@@ -838,10 +901,6 @@ class BallXPitEnv(gym.Env):
                 self.steps_in_menu = 1
             else:
                 self.steps_in_menu += 1
-                reward -= min(0.05 * (self.steps_in_menu / 10.0), 1.0)
-                if self.steps_in_menu >= self.max_steps_in_menu:
-                    reward -= 10.0
-                    truncated = True
 
         self.episode_net_reward += reward
         reward += card_pick_bonus

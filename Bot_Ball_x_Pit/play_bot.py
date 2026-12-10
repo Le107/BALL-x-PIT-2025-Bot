@@ -12,7 +12,7 @@ pydirectinput.FAILSAFE = False
 # Гарантируем стандартную скорость игры 1.0x в боевом режиме
 ball_env.TIME_SCALE = 1.0
 
-MODEL_PATH = "models/ball_x_pit_ricochet_saved"
+MODEL_PATH = "models/ball_x_pit_saved"
 
 if not os.path.exists(MODEL_PATH + ".zip"):
     print(f"[ОШИБКА] Обученная модель {MODEL_PATH}.zip не найдена!")

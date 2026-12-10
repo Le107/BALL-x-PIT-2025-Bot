@@ -27,7 +27,7 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
     """
     Возвращает непрерывный вектор действий [move_x, move_y, aim_x, aim_y] в диапазоне [-1.0 .. 1.0]:
     1. Движение: плавный выбор из 16 направлений с учётом 4 угроз, их скоростей и сбора самоцветов.
-    2. Прицеливание: непрерывный вектор (best_aim_vx, best_aim_vy) на 360° с учётом рикошетов.
+    2. Прицеливание: непрерывный вектор (best_aim_vx, best_aim_vy) с учётом рикошетов.
     """
     global _idle_steps
 
@@ -136,7 +136,7 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
     else:
         _idle_steps = 0
 
-    # 4. Вектор прицеливания на 360° (индексы 24 и 25)
+    # 4. Вектор прицеливания (индексы 24 и 25)
     aim_vx = float(np.clip(latest.item(24), -1.0, 1.0))
     aim_vy = float(np.clip(latest.item(25), -1.0, 1.0))
     a_len = math.hypot(aim_vx, aim_vy)
@@ -152,10 +152,10 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
 class CyclicGuidanceCallback(BaseCallback):
     """
     Циклическое обучение с плавным затуханием доли автопилота (Curriculum):
-    Автопилот постепенно уступает управление нейросети (от 70% до 15%),
-    обучая её непрерывным векторам движения и прицеливания на 360°.
+    Автопилот постепенно уступает управление нейросети (от 100% до 20%),
+    обучая её непрерывным векторам движения и прицеливания.
     """
-    def __init__(self, cycle_duration=60.0, start_ratio=0.70, end_ratio=0.15, decay_steps=150000, verbose=1):
+    def __init__(self, cycle_duration=60.0, start_ratio=1.00, end_ratio=0.20, decay_steps=150000, verbose=1):
         super().__init__(verbose)
         self.recorded_obs = []
         self.recorded_actions = []
@@ -183,7 +183,7 @@ class CyclicGuidanceCallback(BaseCallback):
             self.last_phase_is_autopilot = is_autopilot_phase
             if self.verbose > 0:
                 pct = int(round(ratio * 100))
-                mode_name = f"АВТОПИЛОТ-УЧИТЕЛЬ (вектор 360°, доля {pct}%)" if is_autopilot_phase else f"НЕЙРОСЕТЬ (доля {100 - pct}%)"
+                mode_name = f"АВТОПИЛОТ-УЧИТЕЛЬ (доля {pct}%)" if is_autopilot_phase else f"НЕЙРОСЕТЬ (доля {100 - pct}%)"
                 print(f"[ЦИКЛ {int(self.cycle_duration)}с] Фаза: {mode_name}")
 
         infos = self.locals.get("infos", ())
@@ -251,11 +251,48 @@ class StopOnKeyCallback(BaseCallback):
             return False
         return True
 
+class RollingCheckpointCallback(BaseCallback):
+    def __init__(self, save_freq: int, save_path: str, name_prefix: str = "ball_x_pit", keep_last: int = 3, verbose: int = 1):
+        super().__init__(verbose)
+        self.save_freq = save_freq
+        self.save_path = save_path
+        self.name_prefix = name_prefix
+        self.keep_last = keep_last
+
+    def _on_step(self) -> bool:
+        if self.n_calls % self.save_freq == 0:
+            os.makedirs(self.save_path, exist_ok=True)
+            filename = f"{self.name_prefix}_{self.num_timesteps}_steps.zip"
+            full_path = os.path.join(self.save_path, filename)
+            self.model.save(full_path)
+
+            if self.verbose > 0:
+                print(f"\n[ЧЕКПОИНТ] Сохранена модель: {filename}")
+
+            # Находим все файлы чекпоинтов с этим префиксом и сортируем по времени изменения
+            checkpoints = [
+                os.path.join(self.save_path, f)
+                for f in os.listdir(self.save_path)
+                if f.startswith(f"{self.name_prefix}_") and f.endswith("_steps.zip")
+            ]
+            checkpoints.sort(key=os.path.getmtime)
+
+            # Удаляем самые старые, оставляя только keep_last (3 штуки)
+            while len(checkpoints) > self.keep_last:
+                oldest = checkpoints.pop(0)
+                try:
+                    os.remove(oldest)
+                    if self.verbose > 0:
+                        print(f"[ОЧИСТКА] Удалён старый чекпоинт: {os.path.basename(oldest)}")
+                except OSError:
+                    pass
+
+        return True
 
 os.makedirs("models", exist_ok=True)
 os.makedirs("logs", exist_ok=True)
 
-MODEL_PATH = "models/ball_x_pit_vec360_saved"
+MODEL_PATH = "models/ball_x_pit_saved"
 
 print("Запуск через 3 секунды! Убедитесь, что игра запущена с плагином BepInEx (30 float)...")
 time.sleep(3)
@@ -263,13 +300,15 @@ time.sleep(3)
 env = DummyVecEnv([lambda: BallXPitEnv()])
 env = VecFrameStack(env, n_stack=4)
 
-checkpoint_callback = CheckpointCallback(
+checkpoint_callback = RollingCheckpointCallback(
     save_freq=10000,
     save_path="./models/",
-    name_prefix="ball_x_pit_vec360"
+    name_prefix="ball_x_pit",
+    keep_last=3
 )
+
 stop_callback = StopOnKeyCallback(stop_key="f12")
-cyclic_callback = CyclicGuidanceCallback(cycle_duration=60.0, start_ratio=0.8, end_ratio=0.2, decay_steps=150000)
+cyclic_callback = CyclicGuidanceCallback(cycle_duration=60.0, start_ratio=1.0, end_ratio=0.2, decay_steps=150000)
 callbacks = CallbackList([checkpoint_callback, stop_callback, cyclic_callback])
 
 model = None
@@ -284,7 +323,7 @@ if os.path.exists(MODEL_PATH + ".zip"):
         print(f"[ВНИМАНИЕ] Несовпадение размерностей ({e}). Резервная копия: {backup_path}")
 
 if model is None:
-    print("[ИНФО] Создаём новую нейросеть (Box(4): move_x, move_y, aim_x, aim_y на 360°)...")
+    print("[ИНФО] Создаём новую нейросеть (Box(4): move_x, move_y, aim_x, aim_y)...")
     model = PPO(
         "MlpPolicy",
         env,
@@ -297,7 +336,7 @@ if model is None:
         policy_kwargs=dict(log_std_init=-1.2)
     )
 
-print("\n=== ЦИКЛИЧЕСКОЕ ОБУЧЕНИЕ (ВЕКТОРНОЕ УПРАВЛЕНИЕ И ПРИЦЕЛИВАНИЕ 360°) ===")
+print("\n=== ЦИКЛИЧЕСКОЕ ОБУЧЕНИЕ (ВЕКТОРНОЕ УПРАВЛЕНИЕ И ПРИЦЕЛИВАНИЕ) ===")
 print("  WASD / Мышь — Ручной перехват управления в любой момент")
 print("  F12         — Остановить обучение и сохранить модель\n")
 
