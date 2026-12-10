@@ -427,7 +427,7 @@ class BallXPitEnv(gym.Env):
         self.human_timeout = 2.0
         self.last_click = None
 
-        self.mouse_listener = mouse.Listener(on_move=self._on_mouse_move, on_click=self._on_mouse_click)
+        self.mouse_listener = mouse.Listener(on_click=self._on_mouse_click)
         self.mouse_listener.start()
         self.kb_listener = pynput_kb.Listener(on_press=self._on_key_press)
         self.kb_listener.start()
@@ -452,12 +452,14 @@ class BallXPitEnv(gym.Env):
             self._trigger_human_mode()
 
     def _on_mouse_click(self, x, y, button, pressed):
-        if not self.bot_acting and pressed and button == mouse.Button.left:
+        if self.bot_acting or self.in_menu or self.on_base:
+            return
+        if pressed and button == mouse.Button.left:
             self._trigger_human_mode()
             self.last_click = (x, y)
 
     def _on_key_press(self, key):
-        if self.bot_acting:
+        if self.bot_acting or self.in_menu or self.on_base:
             return
         try:
             if hasattr(key, 'char') and key.char is not None:
@@ -730,10 +732,10 @@ class BallXPitEnv(gym.Env):
                             card_options, self.episode_picked_cards
                         )
                         is_long_anim = card_options[0].startswith(("evo:", "combo:"))
-                        self.next_card_choose_time = now_ui + (0.85 if is_long_anim else 0.50)
+                        self.next_card_choose_time = now_ui + (1.0 if is_long_anim else 0.70)
                     else:
-                        ui_btn_to_press = 0
-                        self.next_card_choose_time = now_ui + 0.50
+                        ui_btn_to_press = -1
+                        self.next_card_choose_time = now_ui + 0.25
                 else:
                     ui_btn_to_press = -1
             else:
