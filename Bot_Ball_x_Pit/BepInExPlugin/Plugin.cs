@@ -503,9 +503,9 @@ namespace BallXPitBotPlugin
 
                     if (hasOpenMenu)
                     {
-                        int idxToClick = (_uiBtnIndex >= 0) ? _uiBtnIndex : 0;
+                        int idxToClick = _uiBtnIndex;
                         _uiBtnIndex = -1;
-                        _nextAutoUiTime = Time.unscaledTime + 0.35f;
+                        _nextAutoUiTime = Time.unscaledTime + 0.45f;
                         ClickCoolButtonInMemory(idxToClick);
                     }
                     else
@@ -616,8 +616,8 @@ namespace BallXPitBotPlugin
                         }
                     }
 
-                    // 1.2. Экран слияния шаров (формируем пару combo:шар1+шар2)
-                    if (lui.ComboSelectItems != null)
+                    // 1.2. Экран слияния шаров (только по команде от Python, когда index >= 0)
+                    if (index >= 0 && lui.ComboSelectItems != null)
                     {
                         var validComboItems = new List<ComboSelectItem>();
                         ComboSelectItem alreadySelected = null;
@@ -709,8 +709,8 @@ namespace BallXPitBotPlugin
                         }
                     }
 
-                    // 1.3. Экран Развития (Evolution)
-                    if (lui.EvoSelectBtns != null)
+                    // 1.3. Экран Развития (Evolution) — только по команде от Python (index >= 0)
+                    if (index >= 0 && lui.EvoSelectBtns != null)
                     {
                         var activeEvos = new List<EvoSelectBtn>();
                         foreach (var evoBtn in lui.EvoSelectBtns)
@@ -721,7 +721,7 @@ namespace BallXPitBotPlugin
                         activeEvos.Sort((a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
                         if (activeEvos.Count > 0)
                         {
-                            int eIdx = (index >= 0 && index < activeEvos.Count) ? index : 0;
+                            int eIdx = Mathf.Clamp(index, 0, activeEvos.Count - 1);
                             var chosenEvo = activeEvos[eIdx];
                             _lastPickedItemName = "evo:" + GetCleanItemId(chosenEvo.gameObject);
                             SimulatePointerClick(chosenEvo.gameObject);
@@ -771,11 +771,11 @@ namespace BallXPitBotPlugin
                             }
                         }
 
-                        if (cards.Count > 0)
+                        if (index >= 0 && cards.Count > 0)
                         {
                             cards.Sort((a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
 
-                            int cIdx = (index >= 0 && index < cards.Count) ? index : (_ballPickCursor % cards.Count);
+                            int cIdx = Mathf.Clamp(index, 0, cards.Count - 1);
                             _ballPickCursor++;
                             var chosenCard = cards[cIdx];
                             _lastPickedItemName = GetCleanItemId(chosenCard.gameObject);
