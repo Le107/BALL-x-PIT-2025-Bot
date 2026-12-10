@@ -198,7 +198,7 @@ class CardEvaluator:
         if min_picks == 0:
             print(f"[НОВОЕ СЛИЯНИЕ] Пробуем новую пару: {best_pair_name} (клик слот {best_click_idx})")
         else:
-            print(f"[СЛИЯНИЕ ПО PICKS] Пара {best_pair_name} (picks={min_picks}, клик слот {best_click_idx})")
+            print(f"[СЛИЯНИЕ] Пара {best_pair_name} (picks={min_picks}, клик слот {best_click_idx})")
         return best_click_idx
 
     def choose_card_index(self, options: list[str], picked_in_run=None) -> int:
@@ -226,7 +226,7 @@ class CardEvaluator:
                     min_res_picks = picks
                     best_res_idx = idx
             chosen_res = options[best_res_idx]
-            print(f"[РЕСУРС ПО PICKS] {chosen_res} (picks={min_res_picks}, слот {best_res_idx})")
+            print(f"[РЕСУРС] {chosen_res} (picks={min_res_picks}, слот {best_res_idx})")
             return best_res_idx
 
         picked_set = set(picked_in_run) if picked_in_run else set()
@@ -269,7 +269,7 @@ class CardEvaluator:
             if min_picks == 0:
                 print(f"[НОВОЕ | {category.upper()}] Пробуем впервые: {chosen_id} (слот {best_idx})")
             else:
-                print(f"[ПО PICKS | {category.upper()}] Вариант {chosen_id} (picks={min_picks}, слот {best_idx})")
+                print(f"[ | {category.upper()}] Вариант {chosen_id} (picks={min_picks}, слот {best_idx})")
             return best_idx
 
         # 3. Запасной вариант среди не-ресурсов
