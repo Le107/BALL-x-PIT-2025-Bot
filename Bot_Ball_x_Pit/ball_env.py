@@ -419,6 +419,7 @@ class BallXPitEnv(gym.Env):
 
         self.last_damage_time = time.time()
         self.last_recall_time = 0.0
+        self.next_card_choose_time = 0.0
 
         self.human_mode = False
         self.bot_acting = False
@@ -722,10 +723,19 @@ class BallXPitEnv(gym.Env):
                 card_pick_bonus = self.card_evaluator.on_card_picked(picked_name, self.episode_net_reward)
 
             if current_state_code == 1:
-                ui_btn_to_press = (
-                    self.card_evaluator.choose_card_index(card_options, self.episode_picked_cards)
-                    if card_options else 0
-                )
+                now_ui = time.time()
+                if now_ui >= self.next_card_choose_time:
+                    if card_options:
+                        ui_btn_to_press = self.card_evaluator.choose_card_index(
+                            card_options, self.episode_picked_cards
+                        )
+                        is_long_anim = card_options[0].startswith(("evo:", "combo:"))
+                        self.next_card_choose_time = now_ui + (0.85 if is_long_anim else 0.50)
+                    else:
+                        ui_btn_to_press = 0
+                        self.next_card_choose_time = now_ui + 0.50
+                else:
+                    ui_btn_to_press = -1
             else:
                 ui_btn_to_press = -1
 
@@ -936,6 +946,7 @@ class BallXPitEnv(gym.Env):
 
         self.last_damage_time = time.time()
         self.last_recall_time = 0.0
+        self.next_card_choose_time = 0.0
 
         self.episode_picked_cards = {}
         self.episode_net_reward = 0.0
