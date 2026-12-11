@@ -114,6 +114,8 @@ namespace BallXPitBotPlugin
         private readonly List<Vector2> _projectileThreats = new List<Vector2>(64);
         private readonly List<Transform> _cachedHazardTransforms = new List<Transform>(32);
         private int _transformScanCounter = 0;
+        private bool _cachedHasBallHit = false;
+        private int _cachedActiveBallsCount = 0;
 
         private static readonly BepInEx.Logging.ManualLogSource _scanLog = BepInEx.Logging.Logger.CreateLogSource("BotScan");
 
@@ -1065,6 +1067,9 @@ namespace BallXPitBotPlugin
                 {
                     _transformScanCounter = 0;
                     _cachedHazardTransforms.Clear();
+                    _cachedHasBallHit = false;
+                    _cachedActiveBallsCount = 0;
+
                     var allTransforms = UnityEngine.Object.FindObjectsOfType<Transform>();
                     foreach (var tr in allTransforms)
                     {
@@ -1072,6 +1077,17 @@ namespace BallXPitBotPlugin
                             continue;
 
                         string objName = tr.gameObject.name;
+                        if (objName.StartsWith("Ball(Clone)"))
+                        {
+                            _cachedActiveBallsCount++;
+                            continue;
+                        }
+                        if (objName.Contains("ricochet") || objName.StartsWith("Enemy death"))
+                        {
+                            _cachedHasBallHit = true;
+                            continue;
+                        }
+
 						if (objName.StartsWith("Danger area rect") ||
 							objName.StartsWith("Danger area circle(") ||
 							objName.StartsWith("Laser Warning") ||
@@ -1459,8 +1475,9 @@ namespace BallXPitBotPlugin
                 _stateOut[12] = e2x;
                 _stateOut[13] = e2y;
                 _stateOut[14] = e3x;
+                int encodedEnemyCount = (_cachedHasBallHit || _cachedActiveBallsCount == 0) ? -enemyCount : enemyCount;
                 _stateOut[15] = e3y;
-                _stateOut[16] = enemyCount;
+                _stateOut[16] = encodedEnemyCount;
                 _stateOut[17] = lowestEnemyX;
                 _stateOut[18] = lowestEnemyY;
                 _stateOut[19] = pickupCount;
