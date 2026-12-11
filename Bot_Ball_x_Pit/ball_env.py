@@ -100,7 +100,8 @@ class BallXPitEnv(gym.Env):
         self.prev_move_y = 0.0
 
         self.last_damage_time = time.time()
-        self.last_recall_time = 0.0
+        self.last_damage_dealt_time = time.time()
+        self.last_recall_time = time.time()
         self.next_card_choose_time = 0.0
         self.last_click_time = 0.0
 
@@ -223,8 +224,8 @@ class BallXPitEnv(gym.Env):
             move_x /= m_len
             move_y /= m_len
 
-        aim_x = float(self.raw_data.item(28))
-        aim_y = float(self.raw_data.item(29))
+        aim_x = float(np.clip(self.raw_data.item(28) / 7.2, -1.0, 1.0))
+        aim_y = float(np.clip(self.raw_data.item(29) / 10.0, -1.0, 1.0))
         card_choice = 0.0
         has_menu_click = False
 
@@ -247,17 +248,13 @@ class BallXPitEnv(gym.Env):
                     has_menu_click = True
                     print(f"[УЧИТЕЛЬ | МЕНЮ] Ваш выбор: {card_options[slot_idx]} (слот {slot_idx}/{num_opts - 1}, цель={card_choice:+.2f})")
             else:
-                # Переводим экранный клик в мировые координаты ямы и берём направление от игрока
+                # Переводим экранный клик в нормированные координаты боевой ямы [-1.0 .. 1.0]
                 world_x = (rel_x - 0.500) / (0.195 / 7.1)
                 world_y = 8.8 - ((rel_y - 0.060) / (0.790 / 18.6))
-                px = float(self.raw_data.item(5))
                 py = float(self.raw_data.item(6))
-                dx = world_x - px
-                dy = world_y - py
-                d_len = math.hypot(dx, dy)
-                if d_len > 0.01:
-                    aim_x = dx / d_len
-                    aim_y = dy / d_len
+                min_world_y = float(np.clip(py + 0.5, -8.8, 9.2))
+                aim_x = float(np.clip(world_x / 7.1, -1.0, 1.0))
+                aim_y = float(np.clip(max(world_y, min_world_y) / 9.3, -1.0, 1.0))
 
         self._last_human_menu_click = has_menu_click
         return np.array([move_x, move_y, aim_x, aim_y, card_choice], dtype=np.float32)
@@ -336,14 +333,8 @@ class BallXPitEnv(gym.Env):
         p3x, p3y = norm_vec(raw.item(24), raw.item(25))
         p4x, p4y = norm_vec(raw.item(26), raw.item(27))
 
-        b_vx = float(raw.item(28))
-        b_vy = float(raw.item(29))
-        b_len = math.hypot(b_vx, b_vy)
-        if b_len > 0.001:
-            best_aim_vx = float(np.clip(b_vx / b_len, -1.0, 1.0))
-            best_aim_vy = float(np.clip(b_vy / b_len, -1.0, 1.0))
-        else:
-            best_aim_vx, best_aim_vy = 0.0, 1.0
+        best_aim_vx = float(np.clip(raw.item(28) / 7.2, -1.0, 1.0))
+        best_aim_vy = float(np.clip(raw.item(29) / 10.0, -1.0, 1.0))
 
         # Признаки меню и хеши карточек (без card_stats.json)
         is_menu = 1.0 if int(raw.item(0)) == 1 else 0.0
@@ -583,10 +574,7 @@ class BallXPitEnv(gym.Env):
 
         state_code = int(raw.item(0))
         cur_hp = float(raw.item(1))
-        state_code = int(raw.item(0))
-        cur_hp = float(raw.item(1))
         max_hp = max(float(raw.item(2)), 1.0)
-        cur_xp = float(raw.item(3))
         cur_xp = float(raw.item(3))
         py_cur = float(raw.item(6))
         has_gem = float(raw.item(7)) > 0.5
@@ -594,14 +582,15 @@ class BallXPitEnv(gym.Env):
         gem_dy = float(raw.item(9))
         e1_dx = float(raw.item(10))
         e1_dy = float(raw.item(11))
-        enemy_count = int(raw.item(16))
+        raw_enemy_val = int(raw.item(16))
+        balls_hitting_or_idle = (raw_enemy_val < 0)
+        enemy_count = abs(raw_enemy_val)
         lowest_enemy_y = float(raw.item(18))
         pickup_count = int(raw.item(19))
         p1_dx = float(raw.item(20))
         p1_dy = float(raw.item(21))
-        best_aim_vx = float(raw.item(28))
-        best_aim_vy = float(raw.item(29))
-
+        best_aim_x = float(np.clip(raw.item(28) / 7.2, -1.0, 1.0))
+        best_aim_y = float(np.clip(raw.item(29) / 10.0, -1.0, 1.0))        
         reward = 0.0
         terminated = False
         truncated = False
@@ -635,23 +624,29 @@ class BallXPitEnv(gym.Env):
                 self.prev_move_x = move_x
                 self.prev_move_y = move_y
 
-                # Награда за совпадение направления выстрела с оптимальным вектором (косинусное сходство)
-                aim_len = math.hypot(aim_x, aim_y)
-                if aim_len > 0.05:
-                    cos_sim = (aim_x / aim_len) * best_aim_vx + (aim_y / aim_len) * best_aim_vy
-                    if cos_sim > 0.85:
-                        reward += 0.14 * cos_sim
-
-                if enemy_count < self.last_enemy_count or cur_xp > self.last_xp:
-                    self.last_damage_time = time.time()
+                # Награда за точность попадания точки прицела в расчётную точку в яме
+                aim_dist = math.hypot(aim_x - best_aim_x, aim_y - best_aim_y)
+                if aim_dist < 0.35:
+                    reward += 0.15 * (1.0 - aim_dist / 0.35)
 
                 now = time.time()
-                if enemy_count > 0 and (now - self.last_damage_time) >= 10.0 and (now - self.last_recall_time) >= 5.0:
-                    print("\n[ТАКТИК] 10 секунд без урона по врагам — нажимаем ПКМ для отзыва шаров!")
-                    click_right_mouse_button()
-                    self.last_recall_time = now
-                    self.last_damage_time = now
+                if balls_hitting_or_idle or enemy_count < self.last_enemy_count or cur_xp > self.last_xp:
+                    self.last_damage_dealt_time = now
 
+                if (
+                    enemy_count > 0
+                    and (now - self.last_damage_dealt_time) >= 2.5
+                    and (now - self.last_recall_time) >= 3.5
+                ):
+                    print("\n[ТАКТИК] 2.5с без попаданий шаров — нажимаем ПКМ для отзыва!")
+                    self.bot_acting = True
+                    try:
+                        click_right_mouse_button()
+                    finally:
+                        self.bot_acting = False
+                    self.last_recall_time = now
+                    self.last_damage_dealt_time = now
+                    
                 if enemy_count < self.last_enemy_count:
                     killed = self.last_enemy_count - enemy_count
                     reward += 1.0 * min(killed, 4)
@@ -739,7 +734,8 @@ class BallXPitEnv(gym.Env):
         self.prev_move_y = 0.0
 
         self.last_damage_time = time.time()
-        self.last_recall_time = 0.0
+        self.last_damage_dealt_time = time.time()
+        self.last_recall_time = time.time()
         self.next_card_choose_time = 0.0
         self.last_click_time = 0.0
 
@@ -765,7 +761,7 @@ class BallXPitEnv(gym.Env):
 
         self.last_hp = float(raw.item(1))
         self.last_xp = float(raw.item(3))
-        self.last_enemy_count = int(raw.item(16))
+        self.last_enemy_count = abs(int(raw.item(16)))
         self.last_pickup_count = int(raw.item(19))
         _, init_cards = self._read_cards_from_plugin()
         return self._normalize_obs(raw, init_cards), {}

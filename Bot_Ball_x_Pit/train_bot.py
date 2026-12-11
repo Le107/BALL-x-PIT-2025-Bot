@@ -136,17 +136,11 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
     else:
         _idle_steps = 0
 
-    # 4. Вектор прицеливания (индексы 24 и 25)
-    aim_vx = float(np.clip(latest.item(24), -1.0, 1.0))
-    aim_vy = float(np.clip(latest.item(25), -1.0, 1.0))
-    a_len = math.hypot(aim_vx, aim_vy)
-    if a_len > 0.001:
-        aim_vx /= a_len
-        aim_vy /= a_len
-    else:
-        aim_vx, aim_vy = 0.0, 1.0
+    # 4. Координаты точки прицела в боевой яме (индексы 24 и 25 уже нормированы в [-1.0 .. 1.0])
+    aim_x = float(np.clip(latest.item(24), -1.0, 1.0))
+    aim_y = float(np.clip(latest.item(25), -1.0, 1.0))
 
-    return np.array([best_dx, best_dy, aim_vx, aim_vy, 0.0], dtype=np.float32)
+    return np.array([best_dx, best_dy, aim_x, aim_y, 0.0], dtype=np.float32)
 
 class CyclicGuidanceCallback(BaseCallback):
     """
@@ -209,10 +203,14 @@ class CyclicGuidanceCallback(BaseCallback):
 
             elif is_autopilot_phase and last_obs is not None:
                 single_obs = last_obs[0].copy()
-                smart_act = compute_smart_autopilot_action(single_obs)
-                base_env.override_action = smart_act
-                self.recorded_obs.append(single_obs)
-                self.recorded_actions.append(smart_act)
+                is_menu_obs = float(single_obs[-8]) > 0.5
+                if not is_menu_obs:
+                    smart_act = compute_smart_autopilot_action(single_obs)
+                    base_env.override_action = smart_act
+                    self.recorded_obs.append(single_obs)
+                    self.recorded_actions.append(smart_act)
+                else:
+                    base_env.override_action = None
 
             else:
                 base_env.override_action = None
@@ -335,10 +333,11 @@ if model is None:
         env,
         verbose=1,
         tensorboard_log="./logs/",
-        learning_rate=0.0003,
+        learning_rate=0.00015,
         n_steps=2048,
         batch_size=128,
         ent_coef=0.005,
+        target_kl=0.03,
         policy_kwargs=dict(log_std_init=-1.2)
     )
 
