@@ -738,21 +738,36 @@ namespace BallXPitBotPlugin
                     }
 
                     // 1.4. Кнопки "Отлично!" (WrapperContents/RowBtns -> BtnContinue) и "Продолжить" (WrapperStats/RowBtns -> BtnStatsContinue)
-                    foreach (var b in coolBtns)
+                    bool hasLevelUpCardsOnScreen = false;
+                    foreach (var cb in coolBtns)
                     {
-                        if (b != null && b.gameObject.activeInHierarchy && b.IsInteractable() && b.transform.parent != null)
+                        if (cb != null && cb.gameObject.activeInHierarchy &&
+                            cb.transform.parent != null && cb.transform.parent.name == "UpgradeList" &&
+                            cb.gameObject.name.StartsWith("LevelUpBtn"))
                         {
-                            string pName = b.transform.parent.name;
-                            string gpName = (b.transform.parent.parent != null) ? b.transform.parent.parent.name : "";
+                            hasLevelUpCardsOnScreen = true;
+                            break;
+                        }
+                    }
 
-                            bool isAwesomeBtn = (gpName == "WrapperContents" && pName == "RowBtns" && b.gameObject.name == "BtnContinue");
-                            bool isStatsContinueBtn = (gpName == "WrapperStats" && pName == "RowBtns" && b.gameObject.name == "BtnStatsContinue");
-
-                            if (isAwesomeBtn || isStatsContinueBtn)
+                    if (!hasLevelUpCardsOnScreen)
+                    {
+                        foreach (var b in coolBtns)
+                        {
+                            if (b != null && b.gameObject.activeInHierarchy && b.IsInteractable() && b.transform.parent != null)
                             {
-                                SimulatePointerClick(b.gameObject);
-                                b.OnClicked?.Invoke();
-                                return;
+                                string pName = b.transform.parent.name;
+                                string gpName = (b.transform.parent.parent != null) ? b.transform.parent.parent.name : "";
+
+                                bool isAwesomeBtn = (gpName == "WrapperContents" && pName == "RowBtns" && b.gameObject.name == "BtnContinue");
+                                bool isStatsContinueBtn = (gpName == "WrapperStats" && pName == "RowBtns" && b.gameObject.name == "BtnStatsContinue");
+
+                                if (isAwesomeBtn || isStatsContinueBtn)
+                                {
+                                    SimulatePointerClick(b.gameObject);
+                                    b.OnClicked?.Invoke();
+                                    return;
+                                }
                             }
                         }
                     }
@@ -785,8 +800,9 @@ namespace BallXPitBotPlugin
                         }
                     }
 
-                    // 1.6. Резервное закрытие окна "Новый уровень!" (CharInfoPanel / BasicInfoPanel)
-                    if (!isCogitator && (lui.PanelFuser == null || !lui.PanelFuser.gameObject.activeInHierarchy))
+                    // 1.6. Резервное закрытие окна "Новый уровень!" (только если на экране НЕТ карточек выбора!)
+                    if (!isCogitator && !hasLevelUpCardsOnScreen &&
+                        (lui.PanelFuser == null || !lui.PanelFuser.gameObject.activeInHierarchy))
                     {
                         lui.OnContinueClicked();
                         return;
@@ -1263,10 +1279,10 @@ namespace BallXPitBotPlugin
                 int minCol = (_arenaHalfWidth > 6.5f) ? 0 : ((_arenaHalfWidth > 5.2f) ? 1 : 2);
                 int maxCol = 10 - minCol;
 
-                // 4. Векторное прицеливание в реальном верхнем секторе игры (от 12° до 168°, шаг 2°)
-                // Игра физически не позволяет стрелять ниже пунктирной линии (minDirY ~ 0.20f)
-                float bestAimVx = 0f;
-                float bestAimVy = 1f;
+                // 4. Свободное координатное прицеливание по яме (строго выше героя) с расчётом рикошетов
+                float minAllowedAimY = Mathf.Clamp(py + 0.5f, -8.8f, 9.2f);
+                float bestTargetX = px;
+                float bestTargetY = Mathf.Clamp(py + 6.0f, minAllowedAimY, 9.2f);
                 float bestAimScore = -9999f;
                 const float minShootDirY = 0.20f; // Минимальный синус угла (~11.5° вверх от горизонтали)
 
@@ -1277,10 +1293,6 @@ namespace BallXPitBotPlugin
                     float wallTop = 10.2f;
                     float wallBottom = -9.6f;
 
-                    // Приоритеты целей:
-                    // 1) Враг, оказавшийся ниже героя (поражается только рикошетом сверху/сбоку)
-                    // 2) Враг в критической близости (< 2.5 юнита)
-                    // 3) Самый нижний враг на арене
                     Vector2 targetEnemy = new Vector2(lowestEnemyX, lowestEnemyY);
                     bool hasEnemyBehind = false;
                     float worstBehindY = 99f;
@@ -1305,17 +1317,17 @@ namespace BallXPitBotPlugin
                         }
                     }
 
-                    // Перебираем 157 направлений в допустимом секторе [12° .. 168°] с шагом 1° + прямой выстрел (если цель выше мин. угла)
                     for (int i = 0; i <= 157; i++)
                     {
                         Vector2 origDir;
+                        bool isDirectShot = false;
                         if (i == 157)
                         {
                             Vector2 toTarget = new Vector2(targetEnemy.x - px, targetEnemy.y - py);
                             if (toTarget.sqrMagnitude < 0.001f) continue;
                             origDir = toTarget.normalized;
-                            // Если прямой выстрел в цель ниже минимального угла игры — пропускаем его, ищем только рикошеты
                             if (origDir.y < minShootDirY) continue;
+                            isDirectShot = true;
                         }
                         else
                         {
@@ -1326,28 +1338,39 @@ namespace BallXPitBotPlugin
 
                         Vector2 dir = origDir;
                         Vector2 curPos = new Vector2(px, py);
+                        Vector2 aimPointInPit = curPos + origDir * 5.0f;
+                        bool foundFirstAnchor = false;
+
+                        if (isDirectShot && targetEnemy.y >= minAllowedAimY)
+                        {
+                            aimPointInPit = targetEnemy;
+                            foundFirstAnchor = true;
+                        }
+
                         bool hitPriority = false;
                         float minDistToPrioritySq = 9999f;
                         float crowdScore = 0f;
                         int bounces = 0;
                         float stepDist = 0.50f;
 
-                        // Для рикошета по нижним врагам увеличиваем дистанцию трассировки (до 60 шагов и 6 отскоков)
                         for (int step = 1; step <= 60; step++)
                         {
                             curPos += dir * stepDist;
 
+                            bool bouncedThisStep = false;
                             if (curPos.x <= wallLeft)
                             {
                                 curPos.x = wallLeft + (wallLeft - curPos.x);
                                 dir.x = -dir.x;
                                 bounces++;
+                                bouncedThisStep = true;
                             }
                             else if (curPos.x >= wallRight)
                             {
                                 curPos.x = wallRight - (curPos.x - wallRight);
                                 dir.x = -dir.x;
                                 bounces++;
+                                bouncedThisStep = true;
                             }
 
                             if (curPos.y >= wallTop)
@@ -1355,12 +1378,24 @@ namespace BallXPitBotPlugin
                                 curPos.y = wallTop - (curPos.y - wallTop);
                                 dir.y = -dir.y;
                                 bounces++;
+                                bouncedThisStep = true;
                             }
                             else if (curPos.y <= wallBottom)
                             {
                                 curPos.y = wallBottom + (wallBottom - curPos.y);
                                 dir.y = -dir.y;
                                 bounces++;
+                                bouncedThisStep = true;
+                            }
+
+                            // Ставим прицел только в точку выше героя (либо первый контакт со стеной/врагом выше py)
+                            if (!foundFirstAnchor && bouncedThisStep && curPos.y >= minAllowedAimY)
+                            {
+                                aimPointInPit = new Vector2(
+                                    Mathf.Clamp(curPos.x, -_arenaHalfWidth, _arenaHalfWidth),
+                                    Mathf.Clamp(curPos.y, minAllowedAimY, 9.2f)
+                                );
+                                foundFirstAnchor = true;
                             }
 
                             if (bounces > 6) break;
@@ -1371,7 +1406,14 @@ namespace BallXPitBotPlugin
                                 minDistToPrioritySq = dPrioSq;
 
                             if (dPrioSq < 1.35f)
+                            {
                                 hitPriority = true;
+                                if (!foundFirstAnchor && curPos.y >= minAllowedAimY)
+                                {
+                                    aimPointInPit = curPos;
+                                    foundFirstAnchor = true;
+                                }
+                            }
 
                             foreach (var ep in _enemyPositions)
                             {
@@ -1379,6 +1421,11 @@ namespace BallXPitBotPlugin
                                 if (dSq < 1.2f)
                                 {
                                     crowdScore += 1.0f + (bounces * 0.65f);
+                                    if (!foundFirstAnchor && ep.y >= minAllowedAimY)
+                                    {
+                                        aimPointInPit = ep;
+                                        foundFirstAnchor = true;
+                                    }
                                 }
                             }
                         }
@@ -1390,17 +1437,9 @@ namespace BallXPitBotPlugin
                         if (totalScore > bestAimScore)
                         {
                             bestAimScore = totalScore;
-                            bestAimVx = origDir.x;
-                            bestAimVy = origDir.y;
+                            bestTargetX = Mathf.Clamp(aimPointInPit.x, -_arenaHalfWidth, _arenaHalfWidth);
+                            bestTargetY = Mathf.Clamp(aimPointInPit.y, minAllowedAimY, 9.2f);
                         }
-                    }
-
-                    // Гарантируем, что итоговый вектор никогда не опустится ниже пунктирной линии
-                    if (bestAimVy < minShootDirY)
-                    {
-                        float signX = (bestAimVx >= 0f) ? 1f : -1f;
-                        bestAimVx = signX * Mathf.Sqrt(1f - minShootDirY * minShootDirY);
-                        bestAimVy = minShootDirY;
                     }
                 }
 
@@ -1433,8 +1472,8 @@ namespace BallXPitBotPlugin
                 _stateOut[25] = p3y;
                 _stateOut[26] = p4x;
                 _stateOut[27] = p4y;
-                _stateOut[28] = bestAimVx;
-                _stateOut[29] = bestAimVy;
+                _stateOut[28] = bestTargetX;
+                _stateOut[29] = bestTargetY;
 
                 Marshal.Copy(_stateOut, 0, _pBuf, 30);
 
