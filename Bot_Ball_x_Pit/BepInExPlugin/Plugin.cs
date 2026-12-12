@@ -121,10 +121,10 @@ namespace BallXPitBotPlugin
 
         public void Start()
         {
-            _hMapFile = CreateFileMapping(new IntPtr(-1), IntPtr.Zero, 0x04, 0, 1024, "BallXPitBotMem");
+            _hMapFile = CreateFileMapping(new IntPtr(-1), IntPtr.Zero, 0x04, 0, 2048, "BallXPitBotMem");
             if (_hMapFile != IntPtr.Zero)
             {
-                _pBuf = MapViewOfFile(_hMapFile, 0xF001F, 0, 0, new UIntPtr(1024));
+                _pBuf = MapViewOfFile(_hMapFile, 0xF001F, 0, 0, new UIntPtr(2048));
             }
         }
 
@@ -136,6 +136,7 @@ namespace BallXPitBotPlugin
             ReadCommandFromMemory();
             ApplyControl();
             WriteStateToMemory();
+            ProcessLobbyBridge();
         }
 
         private static string ExtractAllTextsFromTransform(Transform root)
@@ -280,6 +281,17 @@ namespace BallXPitBotPlugin
                                     _scanLog.LogInfo($"    [EvoItem] {evo.gameObject.name} | INFO=[{ExtractCardIdentity(evo.gameObject)}]");
                             }
                         }
+                    }
+					
+                    // Вывод всех активных кнопок и текстов на базе (для auto_lobby.py)
+                    _scanLog.LogInfo("--- АКТИВНЫЕ ТЕКСТЫ НА ЭКРАНЕ ---");
+                    var tmpObjs = UnityEngine.Object.FindObjectsOfType(Il2CppInterop.Runtime.Il2CppType.Of<TMPro.TextMeshProUGUI>());
+                    foreach (var obj in tmpObjs)
+                    {
+                        var t = obj.TryCast<TMPro.TextMeshProUGUI>();
+                        if (t == null || !t.gameObject.activeInHierarchy || string.IsNullOrEmpty(t.text)) continue;
+                        string pName = (t.transform.parent != null) ? t.transform.parent.name : "";
+                        _scanLog.LogInfo($"  [TMP] {pName}/{t.gameObject.name} = '{t.text.Replace("\n", " ")}'");
                     }
 
                     _scanLog.LogInfo("===========================================================================");
@@ -1575,6 +1587,252 @@ namespace BallXPitBotPlugin
                 BitConverter.GetBytes((ushort)copyLen).CopyTo(_cardsByteBuf, 0);
                 Array.Copy(utf8, 0, _cardsByteBuf, 2, copyLen);
                 Marshal.Copy(_cardsByteBuf, 0, IntPtr.Add(_pBuf, 128), _cardsByteBuf.Length);
+            }
+            catch { }
+        }
+		
+        private int _lastLobbyCmdId = 0;
+
+        private string GetTmpTextByParentAndName(string parentName, string objName)
+        {
+            var tmpObjs = UnityEngine.Object.FindObjectsOfType(Il2CppInterop.Runtime.Il2CppType.Of<TMPro.TextMeshProUGUI>());
+            foreach (var obj in tmpObjs)
+            {
+                var t = obj.TryCast<TMPro.TextMeshProUGUI>();
+                if (t == null || !t.gameObject.activeInHierarchy) continue;
+                if (t.gameObject.name == objName && t.transform.parent != null && t.transform.parent.name == parentName)
+                {
+                    return (t.text ?? "").Replace("\n", " ").Trim();
+                }
+            }
+            return "";
+        }
+
+        private CoolButton FindCoolButton(string parentName, string objName, int index = 0)
+        {
+            var allBtns = UnityEngine.Object.FindObjectsOfType<CoolButton>();
+            var list = new List<CoolButton>();
+            foreach (var b in allBtns)
+            {
+                if (b == null || !b.gameObject.activeInHierarchy) continue;
+                if (b.gameObject.name == objName && b.transform.parent != null && b.transform.parent.name == parentName)
+                {
+                    list.Add(b);
+                }
+            }
+            if (index >= 0 && index < list.Count)
+                return list[index];
+            return null;
+        }
+
+        private bool IsButtonVisiblyActive(CoolButton btn)
+        {
+            if (btn == null || !btn.gameObject.activeInHierarchy || !btn.IsInteractable())
+                return false;
+            var cg = btn.GetComponentInParent<CanvasGroup>();
+            if (cg != null && cg.alpha < 0.5f)
+                return false;
+            var img = btn.GetComponent<UnityEngine.UI.Image>();
+            if (img != null && img.color.a < 0.5f)
+                return false;
+            return true;
+        }
+
+        private void ProcessLobbyBridge()
+        {
+            if (_pBuf == IntPtr.Zero) return;
+
+            try
+            {
+                // Читаем команду от auto_lobby.py со смещения 600 байт: [cmdId, cmdType, arg1]
+                int cmdId = Marshal.ReadInt32(_pBuf, 600);
+                int cmdType = Marshal.ReadInt32(_pBuf, 604);
+                int arg1 = Marshal.ReadInt32(_pBuf, 608);
+
+                if (cmdId != 0 && cmdId != _lastLobbyCmdId)
+                {
+                    _lastLobbyCmdId = cmdId;
+                    if (cmdType == 1) // Клик по SelectCharItem(Clone) по индексу arg1
+                    {
+                        var chars = new List<CoolButton>();
+                        foreach (var b in UnityEngine.Object.FindObjectsOfType<CoolButton>())
+                        {
+                            if (b != null && b.gameObject.activeInHierarchy && b.IsInteractable() &&
+                                b.gameObject.name.StartsWith("SelectCharItem") &&
+                                b.transform.parent != null && b.transform.parent.name == "Content")
+                            {
+                                chars.Add(b);
+                            }
+                        }
+                        if (arg1 >= 0 && arg1 < chars.Count)
+                        {
+                            SimulatePointerClick(chars[arg1].gameObject);
+                            chars[arg1].OnClicked?.Invoke();
+                        }
+                    }
+                    else if (cmdType == 2) // Нажать "Выбрать" в CHAR_SELECT (WrapperUnlocked/WrapperBtns -> BtnPlay)
+                    {
+                        var btn = FindCoolButton("WrapperBtns", "BtnPlay", 0);
+                        if (btn != null && btn.IsInteractable())
+                        {
+                            SimulatePointerClick(btn.gameObject);
+                            btn.OnClicked?.Invoke();
+                        }
+                    }
+                    else if (cmdType == 3) // Нажать слот второго героя в LOADOUT (WrapperFusion -> WrapperChar2)
+                    {
+                        var btn = FindCoolButton("WrapperFusion", "WrapperChar2", 0);
+                        if (btn != null && btn.IsInteractable())
+                        {
+                            SimulatePointerClick(btn.gameObject);
+                            btn.OnClicked?.Invoke();
+                        }
+                    }
+                    else if (cmdType == 4) // Нажать "Продолжить" в LOADOUT (WrapperHome -> BtnPlay)
+                    {
+                        var btn = FindCoolButton("WrapperHome", "BtnPlay", 0);
+                        if (btn != null && btn.IsInteractable())
+                        {
+                            SimulatePointerClick(btn.gameObject);
+                            btn.OnClicked?.Invoke();
+                        }
+                    }
+                    else if (cmdType == 5) // Клик по уровню SelectLevelItem по индексу arg1 (0..7)
+                    {
+                        string targetName = (arg1 == 0) ? "SelectLevelItem" : $"SelectLevelItem ({arg1})";
+                        var btn = FindCoolButton("Content", targetName, 0);
+                        if (btn != null && btn.IsInteractable())
+                        {
+                            SimulatePointerClick(btn.gameObject);
+                            btn.OnClicked?.Invoke();
+                        }
+                    }
+                    else if (cmdType == 6) // Переключить сложность вправо (WrapperMode -> BtnRight)
+                    {
+                        var btn = FindCoolButton("WrapperMode", "BtnRight", 0);
+                        if (btn != null && btn.IsInteractable())
+                        {
+                            SimulatePointerClick(btn.gameObject);
+                        }
+                    }
+                    else if (cmdType == 7) // Нажать "Играть" в LEVEL_SELECT (WrapperInfo/WrapperBtns -> BtnPlay)
+                    {
+                        var btn = FindCoolButton("WrapperBtns", "BtnPlay", 0);
+                        if (btn != null && btn.IsInteractable())
+                        {
+                            SimulatePointerClick(btn.gameObject);
+                            btn.OnClicked?.Invoke();
+                        }
+                    }
+                    else if (cmdType == 8) // Сбросить сложность влево (WrapperMode -> BtnLeft)
+                    {
+                        var btn = FindCoolButton("WrapperMode", "BtnLeft", 0);
+                        if (btn != null && btn.IsInteractable())
+                        {
+                            SimulatePointerClick(btn.gameObject);
+                        }
+                    }
+                    else if (cmdType == 9) // Переключить на "Новая игра+" (HeaderNGPlus -> BtnRight)
+                    {
+                        var btn = FindCoolButton("HeaderNGPlus", "BtnRight", 0);
+                        if (btn != null && btn.IsInteractable())
+                        {
+                            SimulatePointerClick(btn.gameObject);
+                        }
+                    }
+                    else if (cmdType == 10) // Нажать "Хорошо" в диалоге несовместимости героев (Backing/RowBtns -> BtnOk)
+                    {
+                        var btn = FindCoolButton("RowBtns", "BtnOk", 0);
+                        if (btn != null && btn.IsInteractable())
+                        {
+                            SimulatePointerClick(btn.gameObject);
+                            btn.OnClicked?.Invoke();
+                        }
+                    }
+                }
+
+                // Формируем состояние лобби и записываем со смещения 640 байт
+                string screen = "NONE";
+                var allBtnsNow = UnityEngine.Object.FindObjectsOfType<CoolButton>();
+                int charItemsCount = 0;
+                int levelItemsCount = 0;
+                bool hasLoadout = false;
+                var checkStates = new List<string>();
+
+                foreach (var b in allBtnsNow)
+                {
+                    if (b == null || !b.gameObject.activeInHierarchy) continue;
+                    string bName = b.gameObject.name;
+                    string pName = (b.transform.parent != null) ? b.transform.parent.name : "";
+
+                    if (pName == "Content" && bName.StartsWith("SelectCharItem") && b.IsInteractable())
+                        charItemsCount++;
+                    else if (pName == "WrapperFusion" && bName == "WrapperChar2")
+                        hasLoadout = true;
+                    else if (pName == "Content" && bName.StartsWith("SelectLevelItem"))
+                        levelItemsCount++;
+                    else if (pName == "WrapperChars" && bName.StartsWith("LevelCharItem"))
+                    {
+                        string smallIcon = "";
+                        bool hasCheck = false;
+                        foreach (var img in b.GetComponentsInChildren<UnityEngine.UI.Image>(true))
+                        {
+                            if (img == null || !img.gameObject.activeInHierarchy || img.sprite == null) continue;
+                            string sName = img.sprite.name;
+                            if (sName.StartsWith("char_icons_small_"))
+                                smallIcon = sName;
+                            else if (sName == "icon_check")
+                                hasCheck = true;
+                        }
+                        if (!string.IsNullOrEmpty(smallIcon))
+                            checkStates.Add($"{smallIcon}:{(hasCheck ? 1 : 0)}");
+                    }
+                }
+
+                if (charItemsCount > 0) screen = "CHAR_SELECT";
+                else if (hasLoadout) screen = "LOADOUT";
+                else if (levelItemsCount > 0) screen = "LEVEL_SELECT";
+
+                var dialogOkBtn = FindCoolButton("RowBtns", "BtnOk", 0);
+                string sb = $"SCREEN={screen}\n";
+                sb += $"ACK_CMD={cmdId}\n";
+                sb += $"HAS_DIALOG_OK={(dialogOkBtn != null && dialogOkBtn.gameObject.activeInHierarchy ? 1 : 0)}\n";
+
+                if (screen == "CHAR_SELECT")
+                {
+                    sb += $"CHAR_COUNT={charItemsCount}\n";
+                    sb += $"SEL_NAME={GetTmpTextByParentAndName("WrapperDetails", "TxtName")}\n";
+                    sb += $"SEL_LVL={GetTmpTextByParentAndName("WrapperLvl", "TxtLvl")}\n";
+                    sb += $"SEL_XP={GetTmpTextByParentAndName("WrapperLvl", "TxtXP")}\n";
+                    sb += $"CAN_SELECT={(FindCoolButton("WrapperBtns", "BtnPlay", 0) != null ? 1 : 0)}\n";
+                }
+                else if (screen == "LOADOUT")
+                {
+                    sb += $"CHAR1={GetTmpTextByParentAndName("WrapperCharInfo", "TxtName")}\n";
+                    sb += $"CHAR2={GetTmpTextByParentAndName("WrapperFusion", "TxtName (1)")}\n";
+                }
+                else if (screen == "LEVEL_SELECT")
+                {
+                    var playBtn = FindCoolButton("WrapperBtns", "BtnPlay", 0);
+                    var nextModeBtn = FindCoolButton("WrapperMode", "BtnRight", 0);
+                    var prevModeBtn = FindCoolButton("WrapperMode", "BtnLeft", 0);
+                    var ngRightBtn = FindCoolButton("HeaderNGPlus", "BtnRight", 0);
+
+                    sb += $"LEVEL_COUNT={levelItemsCount}\n";
+                    sb += $"CUR_GROUP={GetTmpTextByParentAndName("HeaderNGPlus", "TxtTitle")}\n";
+                    sb += $"CUR_LEVEL={GetTmpTextByParentAndName("WrapperInfo", "TxtName")}\n";
+                    sb += $"CUR_MODE={GetTmpTextByParentAndName("WrapperMode", "TxtModeName")}\n";
+                    sb += $"CAN_PLAY_LVL={(IsButtonVisiblyActive(playBtn) ? 1 : 0)}\n";
+                    sb += $"CAN_NEXT_MODE={(IsButtonVisiblyActive(nextModeBtn) ? 1 : 0)}\n";
+                    sb += $"CAN_PREV_MODE={(IsButtonVisiblyActive(prevModeBtn) ? 1 : 0)}\n";
+                    sb += $"HAS_NG_PLUS={(IsButtonVisiblyActive(ngRightBtn) ? 1 : 0)}\n";
+                    sb += $"CHECKS={string.Join(",", checkStates)}\n";
+                }
+
+                byte[] bytes = System.Text.Encoding.UTF8.GetBytes(sb);
+                int maxLen = Math.Min(bytes.Length, 1380);
+                Marshal.WriteInt32(_pBuf, 640, maxLen);
+                Marshal.Copy(bytes, 0, IntPtr.Add(_pBuf, 644), maxLen);
             }
             catch { }
         }
