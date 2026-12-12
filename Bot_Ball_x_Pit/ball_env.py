@@ -630,7 +630,7 @@ class BallXPitEnv(gym.Env):
                     reward += 0.15 * (1.0 - aim_dist / 0.35)
 
                 now = time.time()
-                if balls_hitting_or_idle or enemy_count < self.last_enemy_count or cur_xp > self.last_xp:
+                if balls_hitting_or_idle or enemy_count < self.last_enemy_count:
                     self.last_damage_dealt_time = now
 
                 if (
