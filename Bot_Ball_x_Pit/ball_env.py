@@ -72,7 +72,7 @@ class BallXPitEnv(gym.Env):
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(5,), dtype=np.float32)
         self.observation_space = spaces.Box(low=-1.5, high=1.5, shape=(35,), dtype=np.float32)
 
-        self.mmf = mmap.mmap(-1, 1024, tagname="BallXPitBotMem")
+        self.mmf = mmap.mmap(-1, 2048, tagname="BallXPitBotMem")
         self.raw_data = np.zeros(30, dtype=np.float32)
 
         self.episode_picked_cards = {}
