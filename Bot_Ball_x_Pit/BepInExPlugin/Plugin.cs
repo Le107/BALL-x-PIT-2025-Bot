@@ -1121,13 +1121,13 @@ namespace BallXPitBotPlugin
                             continue;
 
                         string objName = tr.gameObject.name;
-                        if (objName.StartsWith("Ball(Clone)"))
+                        if (objName.StartsWith("Ball(Clone)") || objName.Contains("Ball GFX"))
                         {
                             _cachedActiveBallsCount++;
                             continue;
                         }
-                        if ((objName.StartsWith("NumberSprite") && tr.localScale.x > 0.05f) ||
-                            objName.StartsWith("Enemy death"))
+                        if (objName.StartsWith("NumberSprite") && tr.localScale.x > 0.05f &&
+                            Mathf.Abs(tr.position.x) < 8.5f && tr.position.y > -10.5f && tr.position.y < 11.5f)
                         {
                             _cachedHasBallHit = true;
                             continue;
