@@ -635,10 +635,10 @@ class BallXPitEnv(gym.Env):
 
                 if (
                     enemy_count > 0
-                    and (now - self.last_damage_dealt_time) >= 2.5
+                    and (now - self.last_damage_dealt_time) >= 5
                     and (now - self.last_recall_time) >= 3.5
                 ):
-                    print("\n[ТАКТИК] 2.5с без попаданий шаров — нажимаем ПКМ для отзыва!")
+                    print("\n[ТАКТИК] 5с без попаданий шаров — нажимаем ПКМ для отзыва!")
                     self.bot_acting = True
                     try:
                         click_right_mouse_button()
