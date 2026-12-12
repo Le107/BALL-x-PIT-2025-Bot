@@ -4,32 +4,31 @@ import struct
 import time
 import keyboard
 
-# Сопоставление имён героев (из WrapperDetails/TxtName) с ID их маленькой иконки char_icons_small_X
-HERO_ICON_ID_MAP = {
-    "Воин": 0,
-    "Шароносец": 1,
-    "Гуляка": 2,
-    "Сокольничий": 3,
-    "Радикал": 4,
-    "Скряга": 5,
-    "Тихоня": 6,
-    "Тактик": 7,
-    "Копатель": 8,
-    "Флагеллант": 9,
-    "Слабак": 10,
-    "Транжира": 11,
-    "Безумный Учёный": 12,
-    "Щитоносец": 13,
-    "Сизиф": 14,
-    "Тень": 15,
-    "Опустевшее Гнездо": 16,
-    "Встроенный": 17,
-    "Кающийся": 18,
-    "Мыслитель": 19,
-    "Сожители": 20,
-    "Беспечный Стрелок": 21,
-}
-
+# Точная карта слотов CHAR_SELECT (0..21) -> ID иконки char_icons_small_X (проверено по логам)
+SLOT_TO_ICON_ID = [
+    0,   # 0: Воин / The Warrior
+    1,   # 1: Беспечный Стрелок / The Itchy Finger
+    2,   # 2: Тихие Соседи / The Cohabitants
+    10,  # 3: Мыслитель / The Cogitator
+    3,   # 4: Кающаяся / The Repentant
+    6,   # 5: Ветеран / The Embedded
+    8,   # 6: Покинутая Мать / The Empty Nester
+    9,   # 7: Тень / The Shade
+    13,  # 8: Местный Сизиф / The Makeshift Sisyphus
+    7,   # 9: Щитоносец / The Shieldbearer
+    12,  # 10: Физик / The Physicist
+    11,  # 11: Транжира / The Spendthrift
+    5,   # 12: Жонглер / The Juggler
+    18,  # 13: Флагеллант / The Flagellant
+    15,  # 14: Проходчик / The Tunneller
+    4,   # 15: Тактик / The Tactician
+    14,  # 16: Тихоня / The Tiptoer
+    16,  # 17: Барахольщик / The Hoary Hoarder
+    17,  # 18: Радикал / The Radical
+    21,  # 19: Сокольничая / The Falconer
+    20,  # 20: Кутила / The Carouser
+    19,  # 21: Шароносец / The Ballbearer
+]
 
 class LobbyBridge:
     def __init__(self, mem_name="BallXPitBotMem", size=2048):
@@ -99,8 +98,17 @@ def dismiss_dialog_if_open(bridge: LobbyBridge) -> bool:
     return False
 
 
-def select_weakest_character(bridge: LobbyBridge, excluded_names: set[str] = None) -> tuple[int, str]:
-    excluded = set(excluded_names) if excluded_names else set()
+def extract_sprite_id(sprite_name: str) -> int | None:
+    if not sprite_name:
+        return None
+    m = re.search(r"(\d+)$", sprite_name.strip())
+    return int(m.group(1)) if m else None
+
+
+_GLOBAL_NAME_TO_SLOT: dict[str, int] = {}
+
+def select_weakest_character(bridge: LobbyBridge, excluded_ids: set[int | str] = None) -> tuple[int, str, int | None]:
+    excluded = set(excluded_ids) if excluded_ids else set()
 
     while True:
         dismiss_dialog_if_open(bridge)
@@ -114,83 +122,74 @@ def select_weakest_character(bridge: LobbyBridge, excluded_names: set[str] = Non
             if cur.get("CAN_SELECT") != "1":
                 continue
             name = clean_ui_text(cur.get("SEL_NAME", ""))
-            if not name or name in excluded:
+            if not name:
+                continue
+            if char_count >= 22:
+                _GLOBAL_NAME_TO_SLOT[name] = idx
+            if name in excluded:
                 continue
             lvl, xp = parse_lvl_xp(cur.get("SEL_LVL", ""), cur.get("SEL_XP", ""))
-            candidates.append((lvl, xp, idx, name))
+            real_slot = _GLOBAL_NAME_TO_SLOT.get(name, idx)
+            candidates.append((lvl, xp, idx, name, real_slot))
 
         if not candidates:
-            return -1, ""
+            return -1, "", None
 
         candidates.sort(key=lambda x: (x[0], x[1], x[2]))
-        best_lvl, best_xp, best_idx, best_name = candidates[0]
-        print(f"[ЛОББИ] Пробую выбрать героя: {best_name} (Ур. {best_lvl}, XP {best_xp}, слот {best_idx})")
+        best_lvl, best_xp, best_idx, best_name, best_real_slot = candidates[0]
+        print(f"[ЛОББИ] Пробую выбрать героя: {best_name} (Ур. {best_lvl}, XP {best_xp}, слот {best_real_slot})")
 
         bridge.send_cmd(1, best_idx, wait_sec=0.18)
-        bridge.send_cmd(2, 0, wait_sec=0.40)  # Нажать "Выбрать"
+        bridge.send_cmd(2, 0, wait_sec=0.40)
 
-        # Проверяем, не появилось ли окно "Этот герой не может составить пару уже выбранному герою."
         if dismiss_dialog_if_open(bridge):
             print(f"[ЛОББИ] Герой '{best_name}' несовместим с напарником -> исключаю и ищу другого...")
             excluded.add(best_name)
             continue
 
-        return best_idx, best_name
+        return best_real_slot, best_name, None
 
 
-def is_hero_completed(checks_map: dict[int, bool], hero_name: str, fallback_idx: int) -> bool:
-    if not checks_map or not hero_name:
+def is_hero_completed(checks_map: dict[int, bool], hero_name: str, slot_idx: int, sprite_id: int | None = None) -> bool:
+    if not checks_map or slot_idx < 0:
         return True
-    # Ищем по точному или частичному совпадению имени в словаре иконок
-    icon_id = HERO_ICON_ID_MAP.get(hero_name)
-    if icon_id is None:
-        for k, v in HERO_ICON_ID_MAP.items():
-            if k.lower() in hero_name.lower() or hero_name.lower() in k.lower():
-                icon_id = v
-                break
-    if icon_id is not None and icon_id in checks_map:
-        return checks_map[icon_id]
-    # Запасной вариант по отсортированному списку ID
-    sorted_ids = sorted(checks_map.keys())
-    if 0 <= fallback_idx < len(sorted_ids):
-        return checks_map[sorted_ids[fallback_idx]]
+    if 0 <= slot_idx < len(SLOT_TO_ICON_ID):
+        icon_id = SLOT_TO_ICON_ID[slot_idx]
+        if icon_id in checks_map:
+            return checks_map[icon_id]
     return True
 
-
 def set_level_to_mode_index(bridge: LobbyBridge, target_mode_idx: int) -> bool:
-    """
-    Сбрасывает сложность выбранного уровня на 'Обычно' (индекс 0),
-    а затем нажимает вправо ровно target_mode_idx раз.
-    Возвращает False, если на этом уровне сложность target_mode_idx ещё не открыта.
-    """
-    # 1. Сбрасываем влево до 'Обычно'
-    while True:
+    # 1. Сбрасываем влево до самой первой сложности
+    for _ in range(15):
         cur = bridge.read_state()
-        if clean_ui_text(cur.get("CUR_MODE", "")) == "Обычно" or cur.get("CAN_PREV_MODE") != "1":
+        if cur.get("CAN_PREV_MODE") != "1":
             break
         bridge.send_cmd(8, 0, wait_sec=0.25)
 
-    # 2. Шагаем вправо target_mode_idx раз
+    # 2. Шагаем вправо ровно target_mode_idx раз
     for _ in range(target_mode_idx):
         cur = bridge.read_state()
         if cur.get("CAN_NEXT_MODE") != "1":
             return False
+        prev_mode = cur.get("CUR_MODE", "")
         bridge.send_cmd(6, 0, wait_sec=0.32)
+        if bridge.read_state().get("CUR_MODE", "") == prev_mode:
+            return False
 
     return True
 
-
-def scan_levels_in_current_group(bridge: LobbyBridge, idx1: int, name1: str, idx2: int, name2: str) -> bool:
-    """
-    Сначала проверяет ВСЕ уровни (0..7) на сложности 0 ('Обычно'),
-    затем ВСЕ уровни на сложности 1 ('Быстро'), затем на сложности 2 ('Быстро+') и т.д.
-    """
+def scan_levels_in_current_group(
+    bridge: LobbyBridge,
+    idx1: int, name1: str, spr1: int | None,
+    idx2: int, name2: str, spr2: int | None,
+) -> bool:
     st = bridge.read_state()
-    group_name = clean_ui_text(st.get("CUR_GROUP", "Основные уровни"))
+    group_name = clean_ui_text(st.get("CUR_GROUP", "Main Stages"))
     level_count = int(st.get("LEVEL_COUNT", 8))
     print(f"[ЛОББИ] Проверяю вкладку '{group_name}' по сложностям (уровней: {level_count})...")
 
-    for mode_idx in range(12):  # Перебираем сложности: 0='Обычно', 1='Быстро', 2='Быстро+', ...
+    for mode_idx in range(12):
         any_level_has_this_mode = False
         mode_display_name = ""
 
@@ -202,57 +201,67 @@ def scan_levels_in_current_group(bridge: LobbyBridge, idx1: int, name1: str, idx
             if cur.get("CAN_PLAY_LVL") != "1" or not lvl_name or "???" in lvl_name:
                 continue
 
-            # Выставляем на уровне сложность mode_idx (начиная со сброса на 'Обычно')
             if not set_level_to_mode_index(bridge, mode_idx):
                 continue
 
             any_level_has_this_mode = True
-            cur = bridge.read_state()
-            if cur.get("SCREEN") != "LEVEL_SELECT":
-                return True
 
-            lvl_name = clean_ui_text(cur.get("CUR_LEVEL", f"Уровень {lvl_idx + 1}"))
-            cur_mode = clean_ui_text(cur.get("CUR_MODE", "Обычно"))
+            checks_map = {}
+            for _ in range(8):
+                cur = bridge.read_state()
+                if cur.get("SCREEN") != "LEVEL_SELECT":
+                    return True
+                checks_map = parse_checks_dict(cur.get("CHECKS", ""))
+                if len(checks_map) >= 20:
+                    break
+                time.sleep(0.10)
+
+            lvl_name = clean_ui_text(cur.get("CUR_LEVEL", f"Level {lvl_idx + 1}"))
+            cur_mode = clean_ui_text(cur.get("CUR_MODE", f"Mode {mode_idx}"))
             mode_display_name = cur_mode
 
-            checks_map = parse_checks_dict(cur.get("CHECKS", ""))
-            c1_done = is_hero_completed(checks_map, name1, idx1)
-            c2_done = is_hero_completed(checks_map, name2, idx2) if name2 else True
+            c1_done = is_hero_completed(checks_map, name1, idx1, spr1)
+            c2_done = is_hero_completed(checks_map, name2, idx2, spr2) if (idx2 >= 0) else True
+
+            print(f"[ЛОББИ] Проверка: {lvl_name} ({cur_mode}) | {name1}={'OK' if c1_done else 'НЕТ'}, {name2}={'OK' if c2_done else 'НЕТ'}")
 
             if not c1_done or not c2_done:
                 print(f"[ЛОББИ] Найден непройденный этап: {lvl_name} ({cur_mode}) [{group_name}] -> Запускаю бой!")
                 bridge.send_cmd(7, 0, wait_sec=0.65)
+                if bridge.read_state().get("HAS_CONFIRM_DIALOG") == "1":
+                    print("[ЛОББИ] Ярус уже пройден -> жму 'Нет' и ищу дальше...")
+                    bridge.send_cmd(11, 0, wait_sec=0.45)
+                    continue
                 return True
 
         if not any_level_has_this_mode:
-            # Ни на одном уровне эта сложность больше не открыта -> заканчиваем вкладку
             break
 
-        print(f"[ЛОББИ] Все открытые уровни на сложности '{mode_display_name}' пройдены -> перехожу к следующей скорости...")
+        print(f"[ЛОББИ] Все открытые уровни на сложности '{mode_display_name}' пройдены -> следующая скорость...")
 
     return False
 
 
 def run_lobby_sequence(bridge: LobbyBridge):
-    print("\n[ЛОББИ] Обнаружен экран выбора героя (после нажатия 'Играть'). Начинаю подбор...")
+    print("\n[ЛОББИ] Обнаружен экран выбора героя. Начинаю подбор...")
     time.sleep(0.35)
 
-    idx1, name1 = select_weakest_character(bridge)
+    idx1, name1, spr1 = select_weakest_character(bridge)
     if idx1 < 0:
         print("[ЛОББИ] Не удалось найти доступных героев.")
         return
 
-    idx2, name2 = -1, ""
+    idx2, name2, spr2 = -1, "", None
     time.sleep(0.30)
     st = bridge.read_state()
 
     if st.get("SCREEN") == "LOADOUT":
-        char2_txt = clean_ui_text(st.get("CHAR2", ""))
-        if "Нет партнера" in char2_txt or not char2_txt:
+        if st.get("HAS_PARTNER") != "1":
             print("[ЛОББИ] Открыто окно второго героя — выбираю напарника...")
             bridge.send_cmd(3, 0, wait_sec=0.45)
             if bridge.read_state().get("SCREEN") == "CHAR_SELECT":
-                idx2, name2 = select_weakest_character(bridge, excluded_names={name1})
+                ex_key = spr1 if spr1 is not None else name1
+                idx2, name2, spr2 = select_weakest_character(bridge, excluded_ids={ex_key})
                 time.sleep(0.30)
 
         if bridge.read_state().get("SCREEN") == "LOADOUT":
@@ -264,19 +273,18 @@ def run_lobby_sequence(bridge: LobbyBridge):
         print(f"[ЛОББИ] Ожидался экран уровней, но текущий экран: {st.get('SCREEN')}")
         return
 
-    if scan_levels_in_current_group(bridge, idx1, name1, idx2, name2):
+    if scan_levels_in_current_group(bridge, idx1, name1, spr1, idx2, name2, spr2):
         return
 
     st = bridge.read_state()
     if st.get("HAS_NG_PLUS") == "1":
-        print("[ЛОББИ] Все этапы в 'Основные уровни' пройдены -> переключаюсь на 'Новая игра+'...")
+        print("[ЛОББИ] Все этапы пройдены -> переключаюсь на 'Новая игра+'...")
         bridge.send_cmd(9, 0, wait_sec=0.40)
-        if scan_levels_in_current_group(bridge, idx1, name1, idx2, name2):
+        if scan_levels_in_current_group(bridge, idx1, name1, spr1, idx2, name2, spr2):
             return
 
-    print("[ЛОББИ] Все открытые уровни и сложности пройдены этими героями -> запускаю текущий выбранный уровень!")
+    print("[ЛОББИ] Все открытые уровни и сложности пройдены -> запускаю текущий выбранный уровень!")
     bridge.send_cmd(7, 0, wait_sec=0.60)
-
 
 def main():
     print("=== АВТО-ЛОББИ BALL x PIT ЗАПУЩЕНО ===")
