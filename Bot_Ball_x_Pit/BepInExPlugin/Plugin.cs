@@ -1664,6 +1664,12 @@ namespace BallXPitBotPlugin
                                 chars.Add(b);
                             }
                         }
+						chars.Sort((a, b) =>
+						{
+							float dy = b.transform.position.y - a.transform.position.y;
+							if (Mathf.Abs(dy) > 0.15f) return dy > 0 ? 1 : -1;
+							return a.transform.position.x.CompareTo(b.transform.position.x);
+						});
                         if (arg1 >= 0 && arg1 < chars.Count)
                         {
                             SimulatePointerClick(chars[arg1].gameObject);
@@ -1749,6 +1755,22 @@ namespace BallXPitBotPlugin
                             btn.OnClicked?.Invoke();
                         }
                     }
+					else if (cmdType == 11) // Нажать нижнюю кнопку "Нет"
+					{
+						var noBtns = new List<CoolButton>();
+						foreach (var b in UnityEngine.Object.FindObjectsOfType<CoolButton>())
+						{
+							if (b != null && b.gameObject.activeInHierarchy && b.IsInteractable() &&
+								b.transform.parent != null && b.transform.parent.name == "RowBtns")
+								noBtns.Add(b);
+						}
+						if (noBtns.Count >= 2)
+						{
+							noBtns.Sort((a, b) => a.transform.position.y.CompareTo(b.transform.position.y));
+							SimulatePointerClick(noBtns[0].gameObject);
+							noBtns[0].OnClicked?.Invoke();
+						}
+					}					
                 }
 
                 // Формируем состояние лобби и записываем со смещения 640 байт
@@ -1758,7 +1780,6 @@ namespace BallXPitBotPlugin
                 int levelItemsCount = 0;
                 bool hasLoadout = false;
                 var checkStates = new List<string>();
-
                 foreach (var b in allBtnsNow)
                 {
                     if (b == null || !b.gameObject.activeInHierarchy) continue;
@@ -1794,22 +1815,66 @@ namespace BallXPitBotPlugin
                 else if (levelItemsCount > 0) screen = "LEVEL_SELECT";
 
                 var dialogOkBtn = FindCoolButton("RowBtns", "BtnOk", 0);
+                int rowBtnsCount = 0;
+                foreach (var b in allBtnsNow)
+                {
+                    if (b != null && b.gameObject.activeInHierarchy && b.transform.parent != null && b.transform.parent.name == "RowBtns")
+                        rowBtnsCount++;
+                }
                 string sb = $"SCREEN={screen}\n";
                 sb += $"ACK_CMD={cmdId}\n";
                 sb += $"HAS_DIALOG_OK={(dialogOkBtn != null && dialogOkBtn.gameObject.activeInHierarchy ? 1 : 0)}\n";
+                sb += $"HAS_CONFIRM_DIALOG={(rowBtnsCount >= 2 ? 1 : 0)}\n";
 
                 if (screen == "CHAR_SELECT")
                 {
+                    // Собираем имена всех активных спрайтов внутри WrapperDetails и выбранного SelectCharItem
+                    var foundSprites = new List<string>();
+                    foreach (var img in UnityEngine.Object.FindObjectsOfType<UnityEngine.UI.Image>())
+                    {
+                        if (img == null || !img.gameObject.activeInHierarchy || img.sprite == null) continue;
+                        string sName = img.sprite.name;
+                        if (sName.StartsWith("char_") || sName.StartsWith("icon_char") || sName.Contains("portrait"))
+                        {
+                            Transform p = img.transform.parent;
+                            while (p != null)
+                            {
+                                if (p.name == "WrapperDetails" || p.name == "WrapperCharInfo")
+                                {
+                                    if (!foundSprites.Contains(sName)) foundSprites.Add(sName);
+                                    break;
+                                }
+                                p = p.parent;
+                            }
+                        }
+                    }
+
                     sb += $"CHAR_COUNT={charItemsCount}\n";
                     sb += $"SEL_NAME={GetTmpTextByParentAndName("WrapperDetails", "TxtName")}\n";
+                    sb += $"SEL_SPRITE={string.Join(",", foundSprites)}\n";
                     sb += $"SEL_LVL={GetTmpTextByParentAndName("WrapperLvl", "TxtLvl")}\n";
                     sb += $"SEL_XP={GetTmpTextByParentAndName("WrapperLvl", "TxtXP")}\n";
                     sb += $"CAN_SELECT={(FindCoolButton("WrapperBtns", "BtnPlay", 0) != null ? 1 : 0)}\n";
                 }
                 else if (screen == "LOADOUT")
                 {
+                    bool hasPartner = false;
+                    var char2Btn = FindCoolButton("WrapperFusion", "WrapperChar2", 0);
+                    if (char2Btn != null)
+                    {
+                        foreach (var img in char2Btn.GetComponentsInChildren<UnityEngine.UI.Image>(true))
+                        {
+                            if (img != null && img.gameObject.activeInHierarchy && img.sprite != null &&
+                                (img.sprite.name.StartsWith("char_icons_") || img.sprite.name.StartsWith("char_portrait_")))
+                            {
+                                hasPartner = true;
+                                break;
+                            }
+                        }
+                    }
                     sb += $"CHAR1={GetTmpTextByParentAndName("WrapperCharInfo", "TxtName")}\n";
                     sb += $"CHAR2={GetTmpTextByParentAndName("WrapperFusion", "TxtName (1)")}\n";
+                    sb += $"HAS_PARTNER={(hasPartner ? 1 : 0)}\n";
                 }
                 else if (screen == "LEVEL_SELECT")
                 {
