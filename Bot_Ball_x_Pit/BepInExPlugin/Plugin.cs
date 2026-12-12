@@ -301,6 +301,50 @@ namespace BallXPitBotPlugin
                     if (Player.I != null)
                         _scanLog.LogInfo($"Player pos: ({Player.I.transform.position.x:F2}, {Player.I.transform.position.y:F2})");
 
+                    // Инспектируем первого живого врага: выводим его компоненты и свойства (HP / урон)
+                    var enemies = UnityEngine.Object.FindObjectsOfType<EnemyMeshController>();
+                    _scanLog.LogInfo($"Всего EnemyMeshController: {enemies.Length}");
+                    foreach (var en in enemies)
+                    {
+                        if (en == null || !en.gameObject.activeInHierarchy) continue;
+                        _scanLog.LogInfo($"  [Enemy] {en.gameObject.name} | pos=({en.transform.position.x:F2}, {en.transform.position.y:F2})");
+                        foreach (var comp in en.GetComponentsInChildren<Component>(false))
+                        {
+                            if (comp == null) continue;
+                            var ilType = comp.GetIl2CppType();
+                            string tName = ilType.Name;
+                            if (tName == "Transform" || tName == "MeshFilter" || tName == "MeshRenderer") continue;
+                            _scanLog.LogInfo($"    [Comp] {tName}");
+                            foreach (var prop in ilType.GetProperties())
+                            {
+                                try
+                                {
+                                    string pName = prop.Name.ToLower();
+                                    if (pName.Contains("hp") || pName.Contains("health") || pName.Contains("dmg") || pName.Contains("damage") || pName.Contains("life"))
+                                    {
+                                        var val = prop.GetValue(comp, null);
+                                        _scanLog.LogInfo($"      Prop {prop.Name} = {val}");
+                                    }
+                                }
+                                catch { }
+                            }
+                            foreach (var fld in ilType.GetFields())
+                            {
+                                try
+                                {
+                                    string fName = fld.Name.ToLower();
+                                    if (fName.Contains("hp") || fName.Contains("health") || fName.Contains("dmg") || fName.Contains("damage") || fName.Contains("life"))
+                                    {
+                                        var val = fld.GetValue(comp);
+                                        _scanLog.LogInfo($"      Field {fld.Name} = {val}");
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                        break; // Инспектируем только одного врага, чтобы не засорять лог
+                    }
+
                     var allTransforms = UnityEngine.Object.FindObjectsOfType<Transform>();
                     foreach (var tr in allTransforms)
                     {
@@ -317,7 +361,7 @@ namespace BallXPitBotPlugin
                         if (nearPlayer || nl.Contains("yeti") || nl.Contains("queen") || nl.Contains("ice") ||
                             nl.Contains("proj") || nl.Contains("warn") || nl.Contains("zone") || nl.Contains("wave") ||
                             nl.Contains("bullet") || nl.Contains("spike") || nl.Contains("hazard") || nl.Contains("attack") ||
-                            nl.Contains("fire") || nl.Contains("arrow"))
+                            nl.Contains("fire") || nl.Contains("arrow") || nl.Contains("dmg") || nl.Contains("damage") || nl.Contains("text") || nl.Contains("num"))
                         {
                             string pName = (tr.parent != null) ? tr.parent.name + "/" : "";
                             _scanLog.LogInfo($"  [Obj] {pName}{n} | pos=({p.x:F2}, {p.y:F2}) | scale=({tr.localScale.x:F1}, {tr.localScale.y:F1})");
@@ -1082,7 +1126,8 @@ namespace BallXPitBotPlugin
                             _cachedActiveBallsCount++;
                             continue;
                         }
-                        if (objName.Contains("ricochet") || objName.StartsWith("Enemy death"))
+                        if ((objName.StartsWith("NumberSprite") && tr.localScale.x > 0.05f) ||
+                            objName.StartsWith("Enemy death"))
                         {
                             _cachedHasBallHit = true;
                             continue;
