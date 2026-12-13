@@ -500,9 +500,11 @@ class BallXPitEnv(gym.Env):
                         move_y = 0.0
                         px_cur = float(current_raw.item(5))
                         py_cur = float(current_raw.item(6))
-                        if not self.tactician_has_shot or (now_t - self.last_click_time >= 0.6):
+                        # Первый выстрел в 2.5с и контрольные выстрелы каждую 1.0с, пока шары не вылетят
+                        if not self.tactician_has_shot or (now_t - self.last_click_time >= 1.0):
                             self._aim_by_vector(aim_x, aim_y, px_cur, py_cur, force_click=True)
                             self.tactician_has_shot = True
+                            self.last_damage_dealt_time = now_t
             else:
                 self.tactician_move_start = None
                 self.tactician_has_shot = False
@@ -655,11 +657,12 @@ class BallXPitEnv(gym.Env):
                 # Во время ожидания полёта шаров у Тактика учитываем ТОЛЬКО:
                 # 1) убийство врагов, 2) подбор XP, 3) изменение HP, 4) таймер отзыва шаров по ПКМ
                 now = time.time()
-                if balls_hitting_or_idle or enemy_count < self.last_enemy_count:
+                if is_tactician_now or balls_hitting_or_idle or enemy_count < self.last_enemy_count:
                     self.last_damage_dealt_time = now
 
                 if (
-                    enemy_count > 0
+                    not is_tactician_now
+                    and enemy_count > 0
                     and (now - self.last_damage_dealt_time) >= 5.0
                     and (now - self.last_recall_time) >= 3.5
                 ):
