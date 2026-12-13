@@ -1296,7 +1296,7 @@ namespace BallXPitBotPlugin
                             Vector2 threatPoint = center + pushDir * virtualOffset;
                             _projectileThreats.Add(threatPoint);
                         }
-                    }					
+                    }
                     else
                     {
                         Vector3 hpPos = tr.position;
@@ -1572,8 +1572,7 @@ namespace BallXPitBotPlugin
                 _stateOut[12] = e2x;
                 _stateOut[13] = e2y;
                 _stateOut[14] = e3x;
-                int valWithHitFlag = (_cachedHasBallHit || _cachedActiveBallsCount == 0) ? (enemyCount + 1000) : enemyCount;
-                int encodedEnemyCount = (_cachedActiveBallsCount > 0) ? -valWithHitFlag : valWithHitFlag;
+                int encodedEnemyCount = _cachedHasBallHit ? (enemyCount + 1000) : enemyCount;
                 _stateOut[15] = e3y;
                 _stateOut[16] = encodedEnemyCount;
                 _stateOut[17] = lowestEnemyX;
