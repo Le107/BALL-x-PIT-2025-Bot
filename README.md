@@ -3,8 +3,7 @@
 - `play_bot.bat` - launch a trained bot. If `train_bot.bat` has never been run, `play_bot.bat` will not work.
 - `train_bot.bat` - the same as `play_bot.bat`, but the bot will improve its skills.
 - `auto_lobby.bat` is a script that, after clicking the `Play` button, selects the weakest hero(s) and starts the easiest level not passed by the hero(one of the heroes) (F8 - stop).
-- The bot transfers control to the user as soon as the “WASD” keys or the left mouse button are pressed, while the bot learns from the user’s movements. After 2 seconds of inactivity, the bot takes control. At the base, the bot is paused.
-- F12 — stop the bot and save the training (weights).
+- The bot transfers control to the user as soon as the “WASD” keys or the left mouse button are pressed, while the bot learns from the user’s movements. After 2 seconds of inactivity, the bot takes control. At the base, the bot is paused. F12 — stop the bot and save the training (weights).
 - `start_all_lobby_train.bat` — run `auto_lobby.bat` and `train_bot.bat` together.
 - `start_all_lobby_play.bat` - run `auto_lobby.bat` and `play_bot.bat` together.
 ---
@@ -13,7 +12,6 @@
 - `play_bot.bat` - запуск обученного бота. Если ни разу не был запущен `train_bot.bat`, `play_bot.bat` работать не будет.
 - `train_bot.bat` - то же что и `play_bot.bat`, но при этом бот будет улучшать свои навыки.
 - `auto_lobby.bat` - Скрипт, который после нажатия кнопки `Играть` выбирает самого(ых) слабого(ых) героя(ев) и запускает самый легкий не пройденный  героем(одним из героев) уровень (F8 - остановить). 
-- Бот передает управление пользователю, как только нажаты клавиши "WASD" или левая кнопка мыши, при этом бот обучается на движениях пользователя. После 2 секунд простоя бот берет управление на себя. На базе бот стоит на паузе.
-- F12 - остановить бота и сохранить обучение (веса).
+- Бот передает управление пользователю, как только нажаты клавиши "WASD" или левая кнопка мыши, при этом бот обучается на движениях пользователя. После 2 секунд простоя бот берет управление на себя. На базе бот стоит на паузе. F12 - остановить бота и сохранить обучение (веса).
 - `start_all_lobby_train.bat` - запустить вместе `auto_lobby.bat` и `train_bot.bat`.
 - `start_all_lobby_play.bat` - запустить вместе `auto_lobby.bat` и `play_bot.bat`.
