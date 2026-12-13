@@ -53,6 +53,7 @@ namespace BallXPitBotPlugin
         private bool _comboCountedThisOpen = false;
 		private bool _movingUpToFive = false;
 		private bool _returningToBase = false;
+		private bool _isVastVoidLevel = false;
         private float _arenaHalfWidth = 4.50f;
         private float _lastCmdTimestamp = -1f;
         private float _lastCmdTime = 0f;
@@ -456,6 +457,45 @@ namespace BallXPitBotPlugin
             catch { }
             return false;
         }
+        private bool IsHeroTactician()
+        {
+            try
+            {
+                if (Player.I == null) return false;
+                string pName = Player.I.gameObject.name;
+                if (pName.Contains("Tactician")) return true;
+
+                foreach (var tr in Player.I.GetComponentsInChildren<Transform>(false))
+                {
+                    if (tr != null && tr.gameObject.name.Contains("Tactician"))
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private bool IsVastVoidVictoryEnding()
+        {
+            if (GameMgr.I == null || GameMgr.I.CurState != GameState.kEndingGame)
+                return false;
+
+            float curHp = (InGameUI.I != null) ? InGameUI.I._curDisplayedHealth : 0f;
+            if (curHp <= 0.01f)
+                return false;
+
+            if (_isVastVoidLevel)
+                return true;
+
+            foreach (var tr in UnityEngine.Object.FindObjectsOfType<Transform>())
+            {
+                if (tr == null || !tr.gameObject.activeInHierarchy) continue;
+                string n = tr.gameObject.name.ToLower();
+                if (n.Contains("void") || n.Contains("abyss") || n.Contains("moon") || n.Contains("endportal"))
+                    return true;
+            }
+            return false;
+        }
 
         private void ApplyControl()
         {
@@ -471,7 +511,7 @@ namespace BallXPitBotPlugin
                 return;
             }
 			
-			if (_botActive && GameMgr.I != null && GameMgr.I.CurState == GameState.kEndingGame)
+			if (_botActive && IsVastVoidVictoryEnding())
 			{
 				try
 				{
@@ -1532,12 +1572,13 @@ namespace BallXPitBotPlugin
                 _stateOut[12] = e2x;
                 _stateOut[13] = e2y;
                 _stateOut[14] = e3x;
-                int encodedEnemyCount = (_cachedHasBallHit || _cachedActiveBallsCount == 0) ? -enemyCount : enemyCount;
+                int valWithHitFlag = (_cachedHasBallHit || _cachedActiveBallsCount == 0) ? (enemyCount + 1000) : enemyCount;
+                int encodedEnemyCount = (_cachedActiveBallsCount > 0) ? -valWithHitFlag : valWithHitFlag;
                 _stateOut[15] = e3y;
                 _stateOut[16] = encodedEnemyCount;
                 _stateOut[17] = lowestEnemyX;
                 _stateOut[18] = lowestEnemyY;
-                _stateOut[19] = pickupCount;
+                _stateOut[19] = IsHeroTactician() ? -(pickupCount + 1) : pickupCount;
                 _stateOut[20] = p1x;
                 _stateOut[21] = p1y;
                 _stateOut[22] = p2x;
@@ -1705,6 +1746,7 @@ namespace BallXPitBotPlugin
                     }
                     else if (cmdType == 5) // Клик по уровню SelectLevelItem по индексу arg1 (0..7)
                     {
+                        _isVastVoidLevel = (arg1 == 7);
                         string targetName = (arg1 == 0) ? "SelectLevelItem" : $"SelectLevelItem ({arg1})";
                         var btn = FindCoolButton("Content", targetName, 0);
                         if (btn != null && btn.IsInteractable())
