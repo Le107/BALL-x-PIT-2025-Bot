@@ -393,11 +393,14 @@ class BallXPitEnv(gym.Env):
 
         self.bot_acting = True
         try:
+            ctypes.windll.user32.SetCursorPos(max(left, screen_x - 3), screen_y)
+            time.sleep(0.015)
             ctypes.windll.user32.SetCursorPos(screen_x, screen_y)
+            time.sleep(0.01)
             now = time.time()
             if force_click or (now - self.last_click_time >= 0.45):
                 ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)
-                time.sleep(0.01)
+                time.sleep(0.02)
                 ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)
                 self.last_click_time = now
         finally:
@@ -478,36 +481,105 @@ class BallXPitEnv(gym.Env):
                     self.episode_picked_cards[picked_name] = self.episode_net_reward
                     
             is_tactician = (float(current_raw.item(19)) < -0.5)
-            balls_flying = (int(current_raw.item(16)) < 0)
+            raw_ev = int(current_raw.item(16))
+            has_dmg_sprites = (abs(raw_ev) >= 1000)
+            cur_ecnt = abs(raw_ev) % 1000
+            cur_low_ey = float(current_raw.item(18))
             tactician_waiting_balls = False
 
             if current_state_code == 0 and is_tactician:
                 now_t = time.time()
-                if balls_flying:
+                px_w = float(current_raw.item(5))
+                py_w = float(current_raw.item(6))
+                # Округляем до 0 знаков (целые клетки), чтобы дрожание минибосса перед прыжком (!) не сбрасывало таймер
+                enemy_snap = (
+                    cur_ecnt,
+                    round(px_w + float(current_raw.item(10)), 0),
+                    round(py_w + float(current_raw.item(11)), 0),
+                    round(px_w + float(current_raw.item(12)), 0),
+                    round(py_w + float(current_raw.item(13)), 0),
+                    round(float(current_raw.item(17)), 0),
+                    round(cur_low_ey, 0),
+                )
+
+                tac_phase = getattr(self, "tac_phase", "WAIT_TURN")
+
+                if tac_phase == "WAIT_TURN":
                     move_x = 0.0
                     move_y = 0.0
-                    self.tactician_move_start = None
-                    self.tactician_has_shot = False
                     tactician_waiting_balls = True
-                else:
-                    if self.tactician_move_start is None:
+
+                    prev_ecnt = getattr(self, "tac_prev_ecnt", cur_ecnt)
+                    prev_low_ey = getattr(self, "tac_prev_low_ey", cur_low_ey)
+
+                    if has_dmg_sprites or cur_ecnt < prev_ecnt:
+                        self.last_damage_dealt_time = now_t
+
+                    if (now_t - getattr(self, "tac_shot_time", 0.0)) >= 0.6:
+                        if (cur_ecnt > 0 and prev_low_ey < 50.0 and cur_low_ey < prev_low_ey - 0.25) or (cur_ecnt > prev_ecnt):
+                            self.tac_enemies_moved = True
+
+                    prev_snap = getattr(self, "tac_enemy_snap", None)
+                    if enemy_snap != prev_snap:
+                        self.tac_enemy_snap = enemy_snap
+                        self.tac_still_since = now_t
+                    else:
+                        still_dur = now_t - getattr(self, "tac_still_since", now_t)
+                        shot_snap = getattr(self, "tac_shot_enemy_snap", None)
+                        ready_after_move = getattr(self, "tac_enemies_moved", False) and still_dur >= 1.0
+                        ready_initial_or_recall = (shot_snap is None) and still_dur >= 1.0
+
+                        if ready_after_move or ready_initial_or_recall:
+                            self.tac_phase = "MOVE_AND_SHOOT"
+                            self.tactician_move_start = now_t
+                            self.tactician_has_shot = False
+                            tactician_waiting_balls = False
+
+                    # Если враг трясётся перед прыжком (!) или шары летают без урона 5с -> отзываем шары и начинаем ход
+                    if self.tac_phase == "WAIT_TURN" and (now_t - self.last_damage_dealt_time) >= 5.0:
+                        print("\n[ТАКТИК] 5с без спрайтов урона — нажимаем ПКМ и начинаем новый ход!")
+                        self.bot_acting = True
+                        try:
+                            click_right_mouse_button()
+                        finally:
+                            self.bot_acting = False
+                        self.last_recall_time = now_t
+                        self.last_damage_dealt_time = now_t
+                        # Сразу даём герою отбежать от прыгающего минибосса и выстрелить!
+                        self.tac_phase = "MOVE_AND_SHOOT"
                         self.tactician_move_start = now_t
                         self.tactician_has_shot = False
+                        tactician_waiting_balls = False
 
+                elif tac_phase == "MOVE_AND_SHOOT":
+                    tactician_waiting_balls = False
                     elapsed = now_t - self.tactician_move_start
                     if elapsed >= 2.5:
                         move_x = 0.0
                         move_y = 0.0
-                        px_cur = float(current_raw.item(5))
-                        py_cur = float(current_raw.item(6))
-                        # Первый выстрел в 2.5с и контрольные выстрелы каждую 1.0с, пока шары не вылетят
-                        if not self.tactician_has_shot or (now_t - self.last_click_time >= 1.0):
-                            self._aim_by_vector(aim_x, aim_y, px_cur, py_cur, force_click=True)
+                        if not self.tactician_has_shot or (now_t - self.last_click_time >= 0.8):
+                            shoot_ax = aim_x if elapsed < 3.5 else float(np.clip(current_raw.item(28) / 7.2, -1.0, 1.0))
+                            shoot_ay = aim_y if elapsed < 3.5 else float(np.clip(current_raw.item(29) / 10.0, -1.0, 1.0))
+                            self._aim_by_vector(shoot_ax, shoot_ay, px_w, py_w, force_click=True)
                             self.tactician_has_shot = True
                             self.last_damage_dealt_time = now_t
+                            self.tac_shot_enemy_snap = enemy_snap
+                            self.tac_shot_time = now_t
+                            self.tac_enemies_moved = False
+                            self.tac_enemy_snap = enemy_snap
+                            self.tac_still_since = now_t
+                            self.tac_phase = "WAIT_TURN"
+
+                self.tac_prev_ecnt = cur_ecnt
+                self.tac_prev_low_ey = cur_low_ey
             else:
-                self.tactician_move_start = None
-                self.tactician_has_shot = False
+                self.tac_phase = "WAIT_TURN"
+                self.tac_shot_enemy_snap = None
+                self.tac_enemies_moved = False
+                self.tac_enemy_snap = None
+                self.tac_still_since = time.time()
+                self.tac_prev_ecnt = cur_ecnt
+                self.tac_prev_low_ey = cur_low_ey
 
             if current_state_code == 1:
                 now_ui = time.time()
@@ -655,26 +727,7 @@ class BallXPitEnv(gym.Env):
                 self.last_gem_dist = None
             elif locals().get("tactician_waiting_balls", False):
                 # Во время ожидания полёта шаров у Тактика учитываем ТОЛЬКО:
-                # 1) убийство врагов, 2) подбор XP, 3) изменение HP, 4) таймер отзыва шаров по ПКМ
-                now = time.time()
-                if is_tactician_now or balls_hitting_or_idle or enemy_count < self.last_enemy_count:
-                    self.last_damage_dealt_time = now
-
-                if (
-                    not is_tactician_now
-                    and enemy_count > 0
-                    and (now - self.last_damage_dealt_time) >= 5.0
-                    and (now - self.last_recall_time) >= 3.5
-                ):
-                    print("\n[ТАКТИК] 5с без попаданий шаров — нажимаем ПКМ для отзыва!")
-                    self.bot_acting = True
-                    try:
-                        click_right_mouse_button()
-                    finally:
-                        self.bot_acting = False
-                    self.last_recall_time = now
-                    self.last_damage_dealt_time = now
-
+                # 1) убийство врагов, 2) подбор XP, 3) изменение HP (отзыв по ПКМ управляется в фазе WAIT_TURN)
                 if enemy_count < self.last_enemy_count:
                     killed = self.last_enemy_count - enemy_count
                     reward += 1.0 * min(killed, 4)
@@ -709,11 +762,12 @@ class BallXPitEnv(gym.Env):
                     reward += 0.15 * (1.0 - aim_dist / 0.35)
 
                 now = time.time()
-                if balls_hitting_or_idle or enemy_count < self.last_enemy_count:
+                if is_tactician_now or balls_hitting_or_idle or enemy_count < self.last_enemy_count:
                     self.last_damage_dealt_time = now
 
                 if (
-                    enemy_count > 0
+                    not is_tactician_now
+                    and enemy_count > 0
                     and (now - self.last_damage_dealt_time) >= 5.0
                     and (now - self.last_recall_time) >= 3.5
                 ):
@@ -808,6 +862,14 @@ class BallXPitEnv(gym.Env):
         self.frozen_ticks = 0
         self.tactician_move_start = None
         self.tactician_has_shot = False
+        self.tactician_wait_start = None
+        self.last_tactician_enemy_y = 99.0
+        self.last_tactician_enemy_cnt = 0
+        self.tac_phase = "WAIT_TURN"
+        self.tac_shot_enemy_snap = None
+        self.tac_enemies_moved = False
+        self.tac_enemy_snap = None
+
 
         self.smooth_move_x = 0.0
         self.smooth_move_y = 0.0
