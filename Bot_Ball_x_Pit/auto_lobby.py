@@ -19,12 +19,12 @@ SLOT_TO_ICON_ID = [
     12,  # 10: Физик / The Physicist
     11,  # 11: Транжира / The Spendthrift
     5,   # 12: Жонглер / The Juggler
-    18,  # 13: Флагеллант / The Flagellant
+    17,  # 13: Флагеллант / The Flagellant
     14,  # 14: Проходчик / The Tunneller
     4,   # 15: Тактик / The Tactician
     15,  # 16: Тихоня / The Tiptoer
     16,  # 17: Барахольщик / The Hoary Hoarder
-    17,  # 18: Радикал / The Radical
+    18,  # 18: Радикал / The Radical
     21,  # 19: Сокольничая / The Falconer
     20,  # 20: Кутила / The Carouser
     19,  # 21: Шароносец / The Ballbearer
