@@ -93,6 +93,8 @@ class BallXPitEnv(gym.Env):
         self.last_aim_vec = (0.0, 1.0)
         self.last_frozen_state = None
         self.frozen_ticks = 0
+        self.tactician_move_start = None
+        self.tactician_has_shot = False
 
         self.smooth_move_x = 0.0
         self.smooth_move_y = 0.0
@@ -335,6 +337,7 @@ class BallXPitEnv(gym.Env):
 
         best_aim_vx = float(np.clip(raw.item(28) / 7.2, -1.0, 1.0))
         best_aim_vy = float(np.clip(raw.item(29) / 10.0, -1.0, 1.0))
+        is_tactician = 1.0 if float(raw.item(19)) < -0.5 else 0.0
 
         # Признаки меню и хеши карточек (без card_stats.json)
         is_menu = 1.0 if int(raw.item(0)) == 1 else 0.0
@@ -353,7 +356,7 @@ class BallXPitEnv(gym.Env):
             e1x, e1y, e2x, e2y, e3x, e3y,
             low_ex_norm, low_ey_norm,
             p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y,
-            best_aim_vx, best_aim_vy, 0.0,
+            best_aim_vx, best_aim_vy, is_tactician,
             is_menu, opts_count_norm,
             slot_hashes[0], slot_hashes[1], slot_hashes[2], slot_hashes[3], slot_hashes[4],
             build_hash_mean
@@ -473,6 +476,36 @@ class BallXPitEnv(gym.Env):
                 self.last_seen_picked_name = picked_name
                 if picked_name not in self.episode_picked_cards:
                     self.episode_picked_cards[picked_name] = self.episode_net_reward
+                    
+            is_tactician = (float(current_raw.item(19)) < -0.5)
+            balls_flying = (int(current_raw.item(16)) < 0)
+            tactician_waiting_balls = False
+
+            if current_state_code == 0 and is_tactician:
+                now_t = time.time()
+                if balls_flying:
+                    move_x = 0.0
+                    move_y = 0.0
+                    self.tactician_move_start = None
+                    self.tactician_has_shot = False
+                    tactician_waiting_balls = True
+                else:
+                    if self.tactician_move_start is None:
+                        self.tactician_move_start = now_t
+                        self.tactician_has_shot = False
+
+                    elapsed = now_t - self.tactician_move_start
+                    if elapsed >= 2.5:
+                        move_x = 0.0
+                        move_y = 0.0
+                        px_cur = float(current_raw.item(5))
+                        py_cur = float(current_raw.item(6))
+                        if not self.tactician_has_shot or (now_t - self.last_click_time >= 0.6):
+                            self._aim_by_vector(aim_x, aim_y, px_cur, py_cur, force_click=True)
+                            self.tactician_has_shot = True
+            else:
+                self.tactician_move_start = None
+                self.tactician_has_shot = False
 
             if current_state_code == 1:
                 now_ui = time.time()
@@ -532,7 +565,7 @@ class BallXPitEnv(gym.Env):
                 ui_btn=ui_btn_to_press
             )
 
-            if current_state_code == 0:
+            if current_state_code == 0 and not is_tactician:
                 px_cur = float(current_raw.item(5))
                 py_cur = float(current_raw.item(6))
                 check_vals = (
@@ -583,10 +616,12 @@ class BallXPitEnv(gym.Env):
         e1_dx = float(raw.item(10))
         e1_dy = float(raw.item(11))
         raw_enemy_val = int(raw.item(16))
-        balls_hitting_or_idle = (raw_enemy_val < 0)
-        enemy_count = abs(raw_enemy_val)
+        abs_enemy_val = abs(raw_enemy_val)
+        balls_hitting_or_idle = (abs_enemy_val >= 1000)
+        enemy_count = abs_enemy_val % 1000
         lowest_enemy_y = float(raw.item(18))
-        pickup_count = int(raw.item(19))
+        raw_pk = int(raw.item(19))
+        pickup_count = abs(raw_pk + 1) if raw_pk < 0 else raw_pk
         p1_dx = float(raw.item(20))
         p1_dy = float(raw.item(21))
         best_aim_x = float(np.clip(raw.item(28) / 7.2, -1.0, 1.0))
@@ -604,6 +639,7 @@ class BallXPitEnv(gym.Env):
 
         if state_code == 0:
             self.survival_steps += 1
+            is_tactician_now = (raw_pk < 0)
             if self.in_menu:
                 fast_menu_bonus = 1.0 if self.steps_in_menu <= 10 else 0.0
                 reward += 5.0 + fast_menu_bonus
@@ -615,6 +651,46 @@ class BallXPitEnv(gym.Env):
                 self.last_enemy_count = enemy_count
                 self.last_pickup_count = pickup_count
                 self.last_gem_dist = None
+            elif locals().get("tactician_waiting_balls", False):
+                # Во время ожидания полёта шаров у Тактика учитываем ТОЛЬКО:
+                # 1) убийство врагов, 2) подбор XP, 3) изменение HP, 4) таймер отзыва шаров по ПКМ
+                now = time.time()
+                if balls_hitting_or_idle or enemy_count < self.last_enemy_count:
+                    self.last_damage_dealt_time = now
+
+                if (
+                    enemy_count > 0
+                    and (now - self.last_damage_dealt_time) >= 5.0
+                    and (now - self.last_recall_time) >= 3.5
+                ):
+                    print("\n[ТАКТИК] 5с без попаданий шаров — нажимаем ПКМ для отзыва!")
+                    self.bot_acting = True
+                    try:
+                        click_right_mouse_button()
+                    finally:
+                        self.bot_acting = False
+                    self.last_recall_time = now
+                    self.last_damage_dealt_time = now
+
+                if enemy_count < self.last_enemy_count:
+                    killed = self.last_enemy_count - enemy_count
+                    reward += 1.0 * min(killed, 4)
+                self.last_enemy_count = enemy_count
+
+                if cur_xp > self.last_xp:
+                    reward += 1.0
+                self.last_xp = cur_xp
+                self.last_pickup_count = pickup_count
+                self.last_gem_dist = None
+
+                hp_diff = cur_hp - self.last_hp
+                if hp_diff < -0.01:
+                    loss_ratio = (-hp_diff) / max_hp
+                    reward -= float(np.clip(loss_ratio * 15.0, 0.5, 6.0))
+                elif hp_diff > 0.01:
+                    heal_ratio = hp_diff / max_hp
+                    reward += float(np.clip(heal_ratio * 11.0, 0.25, 4.5))
+                self.last_hp = cur_hp
             else:
                 reward += min(0.08 + (self.survival_steps * 0.0002), 0.35)
 
@@ -635,7 +711,7 @@ class BallXPitEnv(gym.Env):
 
                 if (
                     enemy_count > 0
-                    and (now - self.last_damage_dealt_time) >= 5
+                    and (now - self.last_damage_dealt_time) >= 5.0
                     and (now - self.last_recall_time) >= 3.5
                 ):
                     print("\n[ТАКТИК] 5с без попаданий шаров — нажимаем ПКМ для отзыва!")
@@ -652,19 +728,19 @@ class BallXPitEnv(gym.Env):
                     reward += 1.0 * min(killed, 4)
                 self.last_enemy_count = enemy_count
 
-                # Штраф, если хотя бы один враг опустился ниже героя (у героя за спиной)
-                enemy_below_player = (enemy_count > 0 and lowest_enemy_y < py_cur)
-                if enemy_below_player:
-                    depth_below = min((py_cur - lowest_enemy_y) / 10.0, 1.0)
-                    reward -= (0.30 + 0.50 * depth_below)
-
-                # Зеркальный контроль поля: штраф, если враг ниже середины, и бонус, если все враги высоко
+                # Контроль линии поля (только для реального времени, не для пошагового Тактика)
                 enemy_past_midfield = (lowest_enemy_y < 0.0)
-                if enemy_past_midfield:
-                    depth_past_mid = min(-lowest_enemy_y / 10.0, 1.0)
-                    reward -= (0.20 + 0.45 * depth_past_mid)
-                elif enemy_count > 0 and lowest_enemy_y > 2.0:
-                    reward += 0.10
+                if not is_tactician_now:
+                    enemy_below_player = (enemy_count > 0 and lowest_enemy_y < py_cur)
+                    if enemy_below_player:
+                        depth_below = min((py_cur - lowest_enemy_y) / 10.0, 1.0)
+                        reward -= (0.30 + 0.50 * depth_below)
+
+                    if enemy_past_midfield:
+                        depth_past_mid = min(-lowest_enemy_y / 10.0, 1.0)
+                        reward -= (0.20 + 0.45 * depth_past_mid)
+                    elif enemy_count > 0 and lowest_enemy_y > 2.0:
+                        reward += 0.10
 
                 if cur_xp > self.last_xp:
                     reward += 1.0
@@ -694,7 +770,6 @@ class BallXPitEnv(gym.Env):
                     reward -= 0.50 * ((1.5 - nearest_proj_dist) / 1.5)
 
                 # Зеркальный контроль здоровья: штраф за урон и награда за лечение
-                # Масштабированный контроль здоровья: пропорционально доле от max_hp
                 hp_diff = cur_hp - self.last_hp
                 if hp_diff < -0.01:
                     loss_ratio = (-hp_diff) / max_hp
@@ -715,6 +790,7 @@ class BallXPitEnv(gym.Env):
         self.episode_net_reward += reward
         reward += card_pick_bonus
         self.episode_net_reward += reward
+        info["tactician_waiting"] = locals().get("tactician_waiting_balls", False)
         return obs, reward, terminated, truncated, info
 
     def reset(self, seed=None, options=None):
@@ -727,6 +803,8 @@ class BallXPitEnv(gym.Env):
         self.last_aim_vec = (0.0, 1.0)
         self.last_frozen_state = None
         self.frozen_ticks = 0
+        self.tactician_move_start = None
+        self.tactician_has_shot = False
 
         self.smooth_move_x = 0.0
         self.smooth_move_y = 0.0
@@ -761,7 +839,8 @@ class BallXPitEnv(gym.Env):
 
         self.last_hp = float(raw.item(1))
         self.last_xp = float(raw.item(3))
-        self.last_enemy_count = abs(int(raw.item(16)))
-        self.last_pickup_count = int(raw.item(19))
+        self.last_enemy_count = abs(int(raw.item(16))) % 1000
+        raw_pk_init = int(raw.item(19))
+        self.last_pickup_count = abs(raw_pk_init + 1) if raw_pk_init < 0 else raw_pk_init
         _, init_cards = self._read_cards_from_plugin()
         return self._normalize_obs(raw, init_cards), {}

@@ -126,8 +126,9 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
             best_score = score
             best_dx, best_dy = dx, dy
 
-    # 3. Защита от замирания в пошаговом режиме (Тактик)
-    if abs(best_dx) < 0.05 and abs(best_dy) < 0.05:
+    # 3. Защита от замирания (только для обычных героев, не для Тактика)
+    is_tactician = float(latest.item(26)) > 0.5
+    if not is_tactician and abs(best_dx) < 0.05 and abs(best_dy) < 0.05:
         _idle_steps += 1
         if _idle_steps > 4:
             best_dx = 0.6 if px_norm < 0.0 else -0.6
@@ -204,7 +205,8 @@ class CyclicGuidanceCallback(BaseCallback):
             elif is_autopilot_phase and last_obs is not None:
                 single_obs = last_obs[0].copy()
                 is_menu_obs = float(single_obs[-8]) > 0.5
-                if not is_menu_obs:
+                is_tac_wait = info.get("tactician_waiting", False)
+                if not is_menu_obs and not is_tac_wait:
                     smart_act = compute_smart_autopilot_action(single_obs)
                     base_env.override_action = smart_act
                     self.recorded_obs.append(single_obs)
