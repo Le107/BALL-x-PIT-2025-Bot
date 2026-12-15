@@ -294,6 +294,43 @@ namespace BallXPitBotPlugin
                         string pName = (t.transform.parent != null) ? t.transform.parent.name : "";
                         _scanLog.LogInfo($"  [TMP] {pName}/{t.gameObject.name} = '{t.text.Replace("\n", " ")}'");
                     }
+					
+                    // Вывод точной сетки 22 героев на экране выбора уровня (по рядам сверху вниз, слева направо)
+                    var lvlIcons = new List<CoolButton>();
+                    foreach (var b in UnityEngine.Object.FindObjectsOfType<CoolButton>())
+                    {
+                        if (b != null && b.gameObject.activeInHierarchy &&
+                            b.transform.parent != null && b.transform.parent.name == "WrapperChars" &&
+                            b.gameObject.name.StartsWith("LevelCharItem"))
+                        {
+                            lvlIcons.Add(b);
+                        }
+                    }
+
+                    if (lvlIcons.Count > 0)
+                    {
+                        lvlIcons.Sort((a, b) =>
+                        {
+                            float dy = b.transform.position.y - a.transform.position.y;
+                            if (Mathf.Abs(dy) > 0.15f) return dy > 0 ? 1 : -1;
+                            return a.transform.position.x.CompareTo(b.transform.position.x);
+                        });
+
+                        _scanLog.LogInfo("=== СЕТКА ГЕРОЕВ НА ЭКРАНЕ УРОВНЯ (СВЕРХУ ВНИЗ, СЛЕВА НАПРАВО) ===");
+                        for (int i = 0; i < lvlIcons.Count; i++)
+                        {
+                            string spr = "?";
+                            bool chk = false;
+                            foreach (var img in lvlIcons[i].GetComponentsInChildren<UnityEngine.UI.Image>(true))
+                            {
+                                if (img == null || !img.gameObject.activeInHierarchy || img.sprite == null) continue;
+                                if (img.sprite.name.StartsWith("char_icons_small_")) spr = img.sprite.name;
+                                else if (img.sprite.name == "icon_check") chk = true;
+                            }
+                            Vector3 p = lvlIcons[i].transform.position;
+                            _scanLog.LogInfo($"  Позиция #{i + 1:D2} (pos={p.x:F1}, {p.y:F1}) -> {spr} | галочка={(chk ? "ДА (1)" : "НЕТ (0)")}");
+                        }
+                    }
 
                     _scanLog.LogInfo("===========================================================================");
                 }
@@ -669,7 +706,7 @@ namespace BallXPitBotPlugin
                     return;
                 }
 
-                if (btnNo != null && btnOk != null)
+                if (btnOk != null)
                 {
                     SimulatePointerClick(btnOk.gameObject);
                     btnOk.OnClicked?.Invoke();
@@ -754,17 +791,22 @@ namespace BallXPitBotPlugin
                                     ? _firstComboBallName
                                     : (alreadySelected != null ? GetCleanItemId(alreadySelected.gameObject) : "");
 
-                                // Ищем второй шар по переданному индексу от Python (если он не совпал с уже выбранным)
+                                // Ищем второй шар по переданному индексу, строго ДРУГОГО типа (!= firstBall)
                                 ComboSelectItem secondItem = null;
                                 if (index >= 0 && index < validComboItems.Count && !validComboItems[index].IsSelected)
                                 {
-                                    secondItem = validComboItems[index];
+                                    string candName = GetCleanItemId(validComboItems[index].gameObject);
+                                    if (string.IsNullOrEmpty(firstBall) || candName != firstBall)
+                                        secondItem = validComboItems[index];
                                 }
-                                else
+
+                                if (secondItem == null)
                                 {
                                     foreach (var item in validComboItems)
                                     {
-                                        if (!item.IsSelected)
+                                        if (item.IsSelected) continue;
+                                        string candName = GetCleanItemId(item.gameObject);
+                                        if (string.IsNullOrEmpty(firstBall) || candName != firstBall)
                                         {
                                             secondItem = item;
                                             break;
@@ -775,7 +817,6 @@ namespace BallXPitBotPlugin
                                 if (secondItem != null)
                                 {
                                     string secondBall = GetCleanItemId(secondItem.gameObject);
-                                    // Сортируем имена по алфавиту, чтобы пара A+B и B+A всегда давала один ключ
                                     string pairKey = string.CompareOrdinal(firstBall, secondBall) <= 0
                                         ? $"{firstBall}+{secondBall}"
                                         : $"{secondBall}+{firstBall}";
@@ -784,6 +825,19 @@ namespace BallXPitBotPlugin
                                     _firstComboBallName = "";
                                     secondItem.OnClicked();
                                     return;
+                                }
+                                else
+                                {
+                                    // Если в списке остались только одинаковые шары — закрываем окно слияния (BtnClose)
+                                    foreach (var b in coolBtns)
+                                    {
+                                        if (b != null && b.gameObject.activeInHierarchy && b.IsInteractable() && b.gameObject.name == "BtnClose")
+                                        {
+                                            SimulatePointerClick(b.gameObject);
+                                            b.OnClicked?.Invoke();
+                                            return;
+                                        }
+                                    }
                                 }
                             }
                             else
