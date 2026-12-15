@@ -7,7 +7,7 @@ import keyboard
 # Точная карта слотов CHAR_SELECT (0..21) -> ID иконки char_icons_small_X (проверено по логам)
 SLOT_TO_ICON_ID = [
     0,   # 0: Воин / The Warrior
-    1,   # 1: Беспечный Стрелок / The Itchy Finger
+    4,   # 1: Беспечный Стрелок / The Itchy Finger
     2,   # 2: Тихие Соседи / The Cohabitants
     10,  # 3: Мыслитель / The Cogitator
     3,   # 4: Кающаяся / The Repentant
@@ -21,7 +21,7 @@ SLOT_TO_ICON_ID = [
     5,   # 12: Жонглер / The Juggler
     15,  # 13: Флагеллант / The Flagellant
     14,  # 14: Проходчик / The Tunneller
-    4,   # 15: Тактик / The Tactician
+    1,   # 15: Тактик / The Tactician
     16,  # 16: Тихоня / The Tiptoer
     18,  # 17: Барахольщик / The Hoary Hoarder
     17,  # 18: Радикал / The Radical
