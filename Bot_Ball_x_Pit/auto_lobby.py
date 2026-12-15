@@ -15,18 +15,18 @@ SLOT_TO_ICON_ID = [
     8,   # 6: Покинутая Мать / The Empty Nester
     9,   # 7: Тень / The Shade
     13,  # 8: Местный Сизиф / The Makeshift Sisyphus
-    7,   # 9: Щитоносец / The Shieldbearer
+    5,   # 9: Щитоносец / The Shieldbearer
     12,  # 10: Физик / The Physicist
-    11,  # 11: Транжира / The Spendthrift
-    5,   # 12: Жонглер / The Juggler
-    15,  # 13: Флагеллант / The Flagellant
-    14,  # 14: Проходчик / The Tunneller
-    1,   # 15: Тактик / The Tactician
-    16,  # 16: Тихоня / The Tiptoer
-    18,  # 17: Барахольщик / The Hoary Hoarder
-    17,  # 18: Радикал / The Radical
-    21,  # 19: Сокольничая / The Falconer
-    20,  # 20: Кутила / The Carouser
+    1,   # 11: Транжира / The Spendthrift
+    11,  # 12: Жонглер / The Juggler
+    7,   # 13: Флагеллант / The Flagellant
+    15,  # 14: Проходчик / The Tunneller
+    14,  # 15: Тактик / The Tactician
+    21,  # 16: Тихоня / The Tiptoer
+    20,  # 17: Барахольщик / The Hoary Hoarder
+    18,  # 18: Радикал / The Radical
+    17,  # 19: Сокольничая / The Falconer
+    16,  # 20: Кутила / The Carouser
     19,  # 21: Шароносец / The Ballbearer
 ]
 
