@@ -95,6 +95,7 @@ class BallXPitEnv(gym.Env):
         self.frozen_ticks = 0
         self.tactician_move_start = None
         self.tactician_has_shot = False
+        self.on_return_to_base_callback = None
 
         self.smooth_move_x = 0.0
         self.smooth_move_y = 0.0
@@ -418,6 +419,8 @@ class BallXPitEnv(gym.Env):
             if not self.on_base:
                 self.on_base = True
                 self._send_to_plugin(active=False, move_x=0.0, move_y=0.0, time_scale=1.0, ui_btn=-1)
+                if callable(self.on_return_to_base_callback):
+                    self.on_return_to_base_callback()
                 print("\n[ПАУЗА] Обучение и бот на паузе — вы находитесь на базе (или в меню).")
             self.frozen_ticks = 0
 
@@ -892,6 +895,8 @@ class BallXPitEnv(gym.Env):
         raw = self._read_raw_from_plugin()
         if int(raw.item(0)) == 3:
             self.on_base = True
+            if callable(self.on_return_to_base_callback):
+                self.on_return_to_base_callback()
             print("\n[ПАУЗА] Ожидание старта нового забега с базы...")
             while int(raw.item(0)) == 3:
                 if keyboard.is_pressed('f12'):

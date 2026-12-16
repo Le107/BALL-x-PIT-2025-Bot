@@ -9,7 +9,7 @@ import torch.nn.functional as F
 import numpy as np
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv, VecFrameStack
-from stable_baselines3.common.callbacks import CheckpointCallback, BaseCallback, CallbackList
+from stable_baselines3.common.callbacks import BaseCallback, CallbackList
 from ball_env import BallXPitEnv
 
 pydirectinput.PAUSE = 0
@@ -25,7 +25,7 @@ _MOVE_CANDIDATES = [(0.0, 0.0)] + [
 
 def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
     """
-    Возвращает непрерывный вектор действий [move_x, move_y, aim_x, aim_y] в диапазоне [-1.0 .. 1.0]:
+    Возвращает непрерывный вектор действий [move_x, move_y, aim_x, aim_y, 0.0] в диапазоне [-1.0 .. 1.0]:
     1. Движение: плавный выбор из 16 направлений с учётом 4 угроз, их скоростей и сбора самоцветов.
     2. Прицеливание: непрерывный вектор (best_aim_vx, best_aim_vy) с учётом рикошетов.
     """
@@ -143,6 +143,7 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
 
     return np.array([best_dx, best_dy, aim_x, aim_y, 0.0], dtype=np.float32)
 
+
 class CyclicGuidanceCallback(BaseCallback):
     """
     Циклическое обучение с плавным затуханием доли автопилота (Curriculum):
@@ -232,7 +233,6 @@ class CyclicGuidanceCallback(BaseCallback):
         self.model.policy.train()
         for _ in range(3):
             distribution = self.model.policy.get_distribution(obs_tensor)
-            # Для непрерывного Box(4,) используем среднее нормального распределения (mean)
             pred_actions = distribution.distribution.mean
             loss = F.smooth_l1_loss(pred_actions, target_actions)
 
@@ -257,6 +257,7 @@ class StopOnKeyCallback(BaseCallback):
             return False
         return True
 
+
 class RollingCheckpointCallback(BaseCallback):
     def __init__(self, save_freq: int, save_path: str, name_prefix: str = "ball_x_pit", keep_last: int = 3, verbose: int = 1):
         super().__init__(verbose)
@@ -275,7 +276,6 @@ class RollingCheckpointCallback(BaseCallback):
             if self.verbose > 0:
                 print(f"\n[ЧЕКПОИНТ] Сохранена модель: {filename}")
 
-            # Находим все файлы чекпоинтов с этим префиксом и сортируем по времени изменения
             checkpoints = [
                 os.path.join(self.save_path, f)
                 for f in os.listdir(self.save_path)
@@ -283,7 +283,6 @@ class RollingCheckpointCallback(BaseCallback):
             ]
             checkpoints.sort(key=os.path.getmtime)
 
-            # Удаляем самые старые, оставляя только keep_last (3 штуки)
             while len(checkpoints) > self.keep_last:
                 oldest = checkpoints.pop(0)
                 try:
@@ -295,6 +294,7 @@ class RollingCheckpointCallback(BaseCallback):
 
         return True
 
+
 os.makedirs("models", exist_ok=True)
 os.makedirs("logs", exist_ok=True)
 
@@ -303,7 +303,8 @@ MODEL_PATH = "models/ball_x_pit_saved"
 print("Запуск через 3 секунды! Убедитесь, что игра запущена с плагином BepInEx (30 float)...")
 time.sleep(3)
 
-env = DummyVecEnv([lambda: BallXPitEnv()])
+raw_env = BallXPitEnv()
+env = DummyVecEnv([lambda: raw_env])
 env = VecFrameStack(env, n_stack=4)
 
 checkpoint_callback = RollingCheckpointCallback(
@@ -329,7 +330,7 @@ if os.path.exists(MODEL_PATH + ".zip"):
         print(f"[ВНИМАНИЕ] Несовпадение размерностей ({e}). Резервная копия: {backup_path}")
 
 if model is None:
-    print("[ИНФО] Создаём новую нейросеть (Box(4): move_x, move_y, aim_x, aim_y)...")
+    print("[ИНФО] Создаём новую нейросеть (Box(5): move_x, move_y, aim_x, aim_y, card_choice)...")
     model = PPO(
         "MlpPolicy",
         env,
@@ -342,6 +343,16 @@ if model is None:
         target_kl=0.03,
         policy_kwargs=dict(log_std_init=-1.2)
     )
+
+
+def save_model_on_base():
+    if cyclic_callback.recorded_actions:
+        cyclic_callback._train_on_guided_data()
+    model.save(MODEL_PATH)
+    print(f"\n[СОХРАНЕНИЕ] Возвращение на базу — модель сохранена в {MODEL_PATH}.zip (шаг {model.num_timesteps})")
+
+
+raw_env.on_return_to_base_callback = save_model_on_base
 
 print("\n=== ЦИКЛИЧЕСКОЕ ОБУЧЕНИЕ (ВЕКТОРНОЕ УПРАВЛЕНИЕ И ПРИЦЕЛИВАНИЕ) ===")
 print("  WASD / Мышь — Ручной перехват управления в любой момент")
