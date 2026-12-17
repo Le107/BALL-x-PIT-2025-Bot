@@ -1865,7 +1865,25 @@ namespace BallXPitBotPlugin
 							SimulatePointerClick(noBtns[0].gameObject);
 							noBtns[0].OnClicked?.Invoke();
 						}
-					}					
+					}
+                    else if (cmdType == 12) // Нажать "Хорошо" в окне ресурсов базы (Backing/RowBtn -> BtnContinue)
+                    {
+                        var btn = FindCoolButton("RowBtn", "BtnContinue", 0);
+                        if (btn != null && btn.IsInteractable())
+                        {
+                            SimulatePointerClick(btn.gameObject);
+                            btn.OnClicked?.Invoke();
+                        }
+                    }
+                    else if (cmdType == 13) // Нажать "Играть" на базе (SidebarRowPlay -> BtnPlay)
+                    {
+                        var btn = FindCoolButton("SidebarRowPlay", "BtnPlay", 0);
+                        if (btn != null && btn.IsInteractable())
+                        {
+                            SimulatePointerClick(btn.gameObject);
+                            btn.OnClicked?.Invoke();
+                        }
+                    }					
                 }
 
                 // Формируем состояние лобби и записываем со смещения 640 байт
@@ -1908,6 +1926,13 @@ namespace BallXPitBotPlugin
                 if (charItemsCount > 0) screen = "CHAR_SELECT";
                 else if (hasLoadout) screen = "LOADOUT";
                 else if (levelItemsCount > 0) screen = "LEVEL_SELECT";
+				
+                var basePlayBtn = FindCoolButton("SidebarRowPlay", "BtnPlay", 0);
+                var offlineOkBtn = FindCoolButton("RowBtn", "BtnContinue", 0);
+                if (screen == "NONE" && GameMgr.I == null && (basePlayBtn != null || offlineOkBtn != null))
+                {
+                    screen = "BASE";
+                }
 
                 var dialogOkBtn = FindCoolButton("RowBtns", "BtnOk", 0);
                 int rowBtnsCount = 0;
@@ -1920,6 +1945,7 @@ namespace BallXPitBotPlugin
                 sb += $"ACK_CMD={cmdId}\n";
                 sb += $"HAS_DIALOG_OK={(dialogOkBtn != null && dialogOkBtn.gameObject.activeInHierarchy ? 1 : 0)}\n";
                 sb += $"HAS_CONFIRM_DIALOG={(rowBtnsCount >= 2 ? 1 : 0)}\n";
+                sb += $"HAS_OFFLINE_OK={(offlineOkBtn != null && offlineOkBtn.gameObject.activeInHierarchy ? 1 : 0)}\n";
 
                 if (screen == "CHAR_SELECT")
                 {
