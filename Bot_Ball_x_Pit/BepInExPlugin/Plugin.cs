@@ -49,8 +49,6 @@ namespace BallXPitBotPlugin
         private float _targetTimeScale = 1.0f;
         private int _uiBtnIndex = -1;
         private int _ballPickCursor = 0;
-        private int _comboSeenCount = 0;
-        private bool _comboCountedThisOpen = false;
 		private bool _movingUpToFive = false;
 		private bool _returningToBase = false;
 		private bool _isVastVoidLevel = false;
@@ -672,10 +670,6 @@ namespace BallXPitBotPlugin
             try
             {
                 bool luiActive = (LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy);
-                if (!luiActive || LevelUpUI.I.PanelFuser == null || !LevelUpUI.I.PanelFuser.gameObject.activeInHierarchy)
-                {
-                    _comboCountedThisOpen = false;
-                }
                 var coolBtns = UnityEngine.Object.FindObjectsOfType<CoolButton>();
 
                 // 0. Диалоговые окна ("Башня некроманта" при GameState=kRevive и др.) -> жмём верхнюю кнопку ("Да")
@@ -719,7 +713,7 @@ namespace BallXPitBotPlugin
                     var lui = LevelUpUI.I;
                     bool isCogitator = IsHeroCogitator();
 
-                    // 1.1. Окно Р/С/Р (Развитие -> Слияние -> Расщепление)
+                    // 1.1. Окно Р/С/Р (полностью независимо от языка — проверка по величине чисел на кнопке Расщепление)
                     if (!isCogitator && lui.PanelFuser != null && lui.PanelFuser.gameObject.activeInHierarchy)
                     {
                         if (lui.BtnFuserEvolution != null && lui.BtnFuserEvolution.gameObject.activeInHierarchy && lui.BtnFuserEvolution.IsAvailable)
@@ -728,20 +722,31 @@ namespace BallXPitBotPlugin
                             return;
                         }
 
+                        bool fissionGivesGold = false;
+                        if (lui.BtnFuserFreeUpgrades != null && lui.BtnFuserFreeUpgrades.gameObject.activeInHierarchy)
+                        {
+                            string fissionTxt = ExtractAllTextsFromTransform(lui.BtnFuserFreeUpgrades.gameObject.transform);
+                            var matches = System.Text.RegularExpressions.Regex.Matches(fissionTxt, @"\d+");
+                            foreach (System.Text.RegularExpressions.Match m in matches)
+                            {
+                                if (int.TryParse(m.Value, out int num) && num >= 25)
+                                {
+                                    fissionGivesGold = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (!fissionGivesGold && lui.BtnFuserFreeUpgrades != null && lui.BtnFuserFreeUpgrades.gameObject.activeInHierarchy && lui.BtnFuserFreeUpgrades.IsAvailable)
+                        {
+                            lui.BtnFuserFreeUpgrades.OnClicked();
+                            return;
+                        }
+
                         if (lui.BtnFuserCombo != null && lui.BtnFuserCombo.gameObject.activeInHierarchy && lui.BtnFuserCombo.IsAvailable)
                         {
-                            if (!_comboCountedThisOpen)
-                            {
-                                _comboCountedThisOpen = true;
-                                _comboSeenCount++;
-                            }
-
-                            // Выбираем Слияние только на каждый 2-й раз (чётные: 2, 4, 6...)
-                            if (_comboSeenCount % 2 == 0)
-                            {
-                                lui.BtnFuserCombo.OnClicked();
-                                return;
-                            }
+                            lui.BtnFuserCombo.OnClicked();
+                            return;
                         }
 
                         if (lui.BtnFuserFreeUpgrades != null && lui.BtnFuserFreeUpgrades.gameObject.activeInHierarchy && lui.BtnFuserFreeUpgrades.IsAvailable)
