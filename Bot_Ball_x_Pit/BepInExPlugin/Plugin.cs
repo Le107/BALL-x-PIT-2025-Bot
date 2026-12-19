@@ -713,7 +713,7 @@ namespace BallXPitBotPlugin
                     var lui = LevelUpUI.I;
                     bool isCogitator = IsHeroCogitator();
 
-                    // 1.1. Окно Р/С/Р (полностью независимо от языка — проверка по величине чисел на кнопке Расщепление)
+                    // 1.1. Окно Р/С/Р
                     if (!isCogitator && lui.PanelFuser != null && lui.PanelFuser.gameObject.activeInHierarchy)
                     {
                         if (lui.BtnFuserEvolution != null && lui.BtnFuserEvolution.gameObject.activeInHierarchy && lui.BtnFuserEvolution.IsAvailable)
