@@ -1,9 +1,33 @@
+import ctypes
+from ctypes import wintypes
 import mmap
 import struct
 import time
 import keyboard
 
 CMD_STRUCT = struct.Struct("<iii")
+user32 = ctypes.windll.user32
+
+def move_cursor_to_right_edge():
+    """Уводит курсор мыши в правую пустую часть окна игры, чтобы он не наводился на список ярусов."""
+    hwnd = user32.FindWindowW(None, "BALL x PIT")
+    if not hwnd:
+        hwnd = user32.FindWindowW(None, "Balls")
+    if not hwnd:
+        hwnd = user32.GetForegroundWindow()
+
+    rect = wintypes.RECT()
+    pt = wintypes.POINT(0, 0)
+    if hwnd and user32.GetClientRect(hwnd, ctypes.byref(rect)) and user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w > 200 and h > 200:
+            user32.SetCursorPos(pt.x + int(w * 0.94), pt.y + int(h * 0.50))
+            return
+
+    sw = user32.GetSystemMetrics(0)
+    sh = user32.GetSystemMetrics(1)
+    user32.SetCursorPos(int(sw * 0.94), int(sh * 0.50))
 
 class BaseBridge:
     def __init__(self):
@@ -61,8 +85,10 @@ def main():
                 continue
 
             if st.get("SCREEN") == "BASE":
-                print("[БАЗА] Нажимаю кнопку 'Играть' -> передаю управление в auto_lobby.py...")
-                bridge.send_cmd(13, 0, wait_sec=1.00)
+                print("[БАЗА] Нажимаю кнопку 'Играть' и увожу курсор вправо -> передаю управление в auto_lobby.py...")
+                bridge.send_cmd(13, 0, wait_sec=0.20)
+                move_cursor_to_right_edge()
+                time.sleep(0.80)
         else:
             was_on_base = False
 
