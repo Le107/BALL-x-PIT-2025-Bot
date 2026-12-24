@@ -32,8 +32,8 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
     global _idle_steps
 
     # Текущий кадр (последние 35 признаков) и предыдущий кадр из стека
-    latest = obs_vec[-35:]
-    prev = obs_vec[-70:-35] if len(obs_vec) >= 70 else latest
+    latest = obs_vec[-38:]
+    prev = obs_vec[-76:-38] if len(obs_vec) >= 76 else latest
 
     px_norm = float(latest.item(2))
     py_norm = float(latest.item(3))
@@ -141,7 +141,7 @@ def compute_smart_autopilot_action(obs_vec: np.ndarray) -> np.ndarray:
     aim_x = float(np.clip(latest.item(24), -1.0, 1.0))
     aim_y = float(np.clip(latest.item(25), -1.0, 1.0))
 
-    return np.array([best_dx, best_dy, aim_x, aim_y, 0.0], dtype=np.float32)
+    return np.array([best_dx, best_dy, aim_x, aim_y, 0.0, 0.0], dtype=np.float32)
 
 
 class CyclicGuidanceCallback(BaseCallback):
@@ -192,7 +192,7 @@ class CyclicGuidanceCallback(BaseCallback):
                 human_act = info.get("human_action")
                 if human_act is not None and last_obs is not None:
                     single_obs = last_obs[0].copy()
-                    is_menu_obs = float(single_obs[-8]) > 0.5
+                    is_menu_obs = float(single_obs[-11]) > 0.5
                     if is_menu_obs:
                         if info.get("human_menu_click", False):
                             for _ in range(8):
@@ -205,7 +205,7 @@ class CyclicGuidanceCallback(BaseCallback):
 
             elif is_autopilot_phase and last_obs is not None:
                 single_obs = last_obs[0].copy()
-                is_menu_obs = float(single_obs[-8]) > 0.5
+                is_menu_obs = float(single_obs[-11]) > 0.5
                 is_tac_wait = info.get("tactician_waiting", False)
                 if not is_menu_obs and not is_tac_wait:
                     smart_act = compute_smart_autopilot_action(single_obs)

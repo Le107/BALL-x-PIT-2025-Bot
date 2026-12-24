@@ -68,9 +68,9 @@ class BallXPitEnv(gym.Env):
         super(BallXPitEnv, self).__init__()
         
         # Непрерывное векторное управление (4 числа в диапазоне [-1.0 .. 1.0]):
-        # [0] move_x, [1] move_y, [2] aim_x, [3] aim_y, [4] card_choice
-        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(5,), dtype=np.float32)
-        self.observation_space = spaces.Box(low=-1.5, high=1.5, shape=(35,), dtype=np.float32)
+        # [0] move_x, [1] move_y, [2] aim_x, [3] aim_y, [4] card_choice, [5] menu_special
+        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(6,), dtype=np.float32)
+        self.observation_space = spaces.Box(low=-1.5, high=1.5, shape=(38,), dtype=np.float32)
 
         self.mmf = mmap.mmap(-1, 2048, tagname="BallXPitBotMem")
         self.raw_data = np.zeros(30, dtype=np.float32)
@@ -231,7 +231,19 @@ class BallXPitEnv(gym.Env):
         aim_x = float(np.clip(self.raw_data.item(28) / 7.2, -1.0, 1.0))
         aim_y = float(np.clip(self.raw_data.item(29) / 10.0, -1.0, 1.0))
         card_choice = 0.0
+        menu_special = 0.0
         has_menu_click = False
+
+        if int(self.raw_data.item(0)) == 1:
+            _, menu_flags, card_options = self._read_cards_from_plugin()
+            if "[manual:reroll]" in menu_flags:
+                menu_special = 0.85
+                has_menu_click = True
+                print(f"[УЧИТЕЛЬ | МЕНЮ] Ваш выбор: Бесплатный переброс (menu_special={menu_special:+.2f})")
+            elif "[manual:banish]" in menu_flags:
+                menu_special = -0.85
+                has_menu_click = True
+                print(f"[УЧИТЕЛЬ | МЕНЮ] Ваш выбор: Сбросить / Исключить карту (menu_special={menu_special:+.2f})")
 
         if self.last_click is not None:
             cx, cy = self.last_click
@@ -241,16 +253,18 @@ class BallXPitEnv(gym.Env):
             rel_y = (cy - top) / max(h, 1)
 
             if int(self.raw_data.item(0)) == 1:
-                _, card_options = self._read_cards_from_plugin()
-                num_opts = len(card_options)
-                # Карточки/эволюции расположены по горизонтали в центральной зоне [0.22 .. 0.78]
-                if num_opts > 0 and 0.22 <= rel_x <= 0.78 and 0.20 <= rel_y <= 0.85:
-                    norm_x = (rel_x - 0.22) / 0.56
-                    slot_idx = min(max(int(norm_x * num_opts), 0), num_opts - 1)
-                    # Вычисляем центр выбранного слота в диапазоне [-1.0 .. 1.0]
-                    card_choice = ((slot_idx + 0.5) / num_opts) * 2.0 - 1.0
-                    has_menu_click = True
-                    print(f"[УЧИТЕЛЬ | МЕНЮ] Ваш выбор: {card_options[slot_idx]} (слот {slot_idx}/{num_opts - 1}, цель={card_choice:+.2f})")
+                if not has_menu_click:
+                    _, menu_flags, card_options = self._read_cards_from_plugin()
+                    num_opts = len(card_options)
+                    # Карточки/эволюции расположены по горизонтали в центральной зоне [0.22 .. 0.78]
+                    if num_opts > 0 and 0.22 <= rel_x <= 0.78 and 0.20 <= rel_y <= 0.85:
+                        norm_x = (rel_x - 0.22) / 0.56
+                        slot_idx = min(max(int(norm_x * num_opts), 0), num_opts - 1)
+                        card_choice = ((slot_idx + 0.5) / num_opts) * 2.0 - 1.0
+                        menu_special = 0.0
+                        has_menu_click = True
+                        action_label = "Исключение карты" if "[banish_active]" in menu_flags else "Выбор карты"
+                        print(f"[УЧИТЕЛЬ | МЕНЮ] {action_label}: {card_options[slot_idx]} (слот {slot_idx}/{num_opts - 1}, цель={card_choice:+.2f})")
             else:
                 # Переводим экранный клик в нормированные координаты боевой ямы [-1.0 .. 1.0]
                 world_x = (rel_x - 0.500) / (0.195 / 7.1)
@@ -261,7 +275,7 @@ class BallXPitEnv(gym.Env):
                 aim_y = float(np.clip(max(world_y, min_world_y) / 9.3, -1.0, 1.0))
 
         self._last_human_menu_click = has_menu_click
-        return np.array([move_x, move_y, aim_x, aim_y, card_choice], dtype=np.float32)
+        return np.array([move_x, move_y, aim_x, aim_y, card_choice, menu_special], dtype=np.float32)
 
     def _send_to_plugin(self, active: bool, move_x: float, move_y: float, time_scale: float, ui_btn: int = -1):
         ts = float(time.monotonic() % 10000.0) + 1.0
@@ -295,14 +309,20 @@ class BallXPitEnv(gym.Env):
             if 0 < length <= 358:
                 text = raw_bytes[2:2 + length].decode('utf-8', errors='ignore')
                 parts = text.split('|')
-                picked = parts[0].replace('picked:', '', 1) if parts else ""
-                options = [p for p in parts[1:] if p]
-                return picked, options
+                picked = parts[0].replace('picked:', '', 1) if len(parts) > 0 else ""
+                flags = parts[1].replace('flags:', '', 1) if len(parts) > 1 and parts[1].startswith('flags:') else ""
+                start_idx = 2 if (len(parts) > 1 and parts[1].startswith('flags:')) else 1
+                options = [p for p in parts[start_idx:] if p]
+                return picked, flags, options
         except Exception:
             pass
-        return "", []
+        return "", "", []
 
-    def _normalize_obs(self, raw: np.ndarray, card_options: list[str] = None) -> np.ndarray:
+    def _normalize_obs(self, raw: np.ndarray, card_options: list[str] = None, menu_flags: str = "") -> np.ndarray:
+        can_reroll = 1.0 if "[reroll]" in menu_flags else 0.0
+        can_banish = 1.0 if "[banish]" in menu_flags else 0.0
+        banish_active = 1.0 if "[banish_active]" in menu_flags else 0.0
+        
         hp_ratio = float(np.clip(raw.item(1) / max(abs(raw.item(2)), 1.0), 0.0, 1.0))
         xp_ratio = float(np.clip(raw.item(3) / max(raw.item(4), 1.0), 0.0, 1.0))
         
@@ -361,7 +381,8 @@ class BallXPitEnv(gym.Env):
             best_aim_vx, best_aim_vy, is_tactician,
             is_menu, opts_count_norm,
             slot_hashes[0], slot_hashes[1], slot_hashes[2], slot_hashes[3], slot_hashes[4],
-            build_hash_mean
+            build_hash_mean,
+            can_reroll, can_banish, banish_active
         ), dtype=np.float32)
 
     def _aim_by_vector(self, aim_x: float, aim_y: float, px: float, py: float, force_click: bool = False):
@@ -443,6 +464,7 @@ class BallXPitEnv(gym.Env):
         aim_x = float(np.clip(act_arr[2], -1.0, 1.0))
         aim_y = float(np.clip(act_arr[3], -1.0, 1.0))
         card_choice_val = float(np.clip(act_arr[4], -1.0, 1.0)) if len(act_arr) > 4 else 0.0
+        menu_special_val = float(np.clip(act_arr[5], -1.0, 1.0)) if len(act_arr) > 5 else 0.0
         
         card_pick_bonus = 0.0
         
@@ -478,7 +500,7 @@ class BallXPitEnv(gym.Env):
                 move_y /= m_len
 
             card_pick_bonus = 0.0
-            picked_name, card_options = self._read_cards_from_plugin()
+            picked_name, menu_flags, card_options = self._read_cards_from_plugin()
             if picked_name and picked_name != self.last_seen_picked_name:
                 self.last_seen_picked_name = picked_name
                 if picked_name not in self.episode_picked_cards:
@@ -611,22 +633,36 @@ class BallXPitEnv(gym.Env):
                             print(f"[РЕСУРС] {chosen_name} (picks={min_p + 1}, слот {best_res_idx}/{num_opts - 1})")
                             self.next_card_choose_time = now_ui + 0.70
                         else:
-                            # Боевые карты/эволюции/слияния выбирает нейросеть
-                            norm_pos = (card_choice_val + 1.0) * 0.5
-                            chosen_idx = non_res_indices[min(int(norm_pos * len(non_res_indices)), len(non_res_indices) - 1)]
+                            can_reroll = "[reroll]" in menu_flags
+                            can_banish = "[banish]" in menu_flags
+                            banish_active = "[banish_active]" in menu_flags
 
-                            if "[sel]" in card_options[chosen_idx] and len(non_res_indices) > 1:
-                                valid_indices = [i for i in non_res_indices if "[sel]" not in card_options[i]]
-                                if valid_indices:
-                                    chosen_idx = valid_indices[min(int(norm_pos * len(valid_indices)), len(valid_indices) - 1)]
+                            if not banish_active and menu_special_val > 0.35 and can_reroll:
+                                ui_btn_to_press = 10
+                                print(f"[НЕЙРОСЕТЬ | ПЕРЕБРОС] Нажимаем Бесплатный переброс (выход={menu_special_val:+.2f})")
+                                self.next_card_choose_time = now_ui + 0.85
+                            elif not banish_active and menu_special_val < -0.35 and can_banish:
+                                ui_btn_to_press = 11
+                                print(f"[НЕЙРОСЕТЬ | СБРОС] Активируем режим исключения карты (выход={menu_special_val:+.2f})")
+                                self.next_card_choose_time = now_ui + 0.65
+                            else:
+                                # Боевые карты/эволюции/слияния выбирает нейросеть (взятие или исключение)
+                                norm_pos = (card_choice_val + 1.0) * 0.5
+                                chosen_idx = non_res_indices[min(int(norm_pos * len(non_res_indices)), len(non_res_indices) - 1)]
 
-                            ui_btn_to_press = chosen_idx
-                            chosen_name = card_options[chosen_idx]
-                            if num_opts > 1:
-                                print(f"[НЕЙРОСЕТЬ | ВЫБОР] {chosen_name} (слот {chosen_idx}/{num_opts - 1}, выход={card_choice_val:+.2f})")
+                                if "[sel]" in card_options[chosen_idx] and len(non_res_indices) > 1:
+                                    valid_indices = [i for i in non_res_indices if "[sel]" not in card_options[i]]
+                                    if valid_indices:
+                                        chosen_idx = valid_indices[min(int(norm_pos * len(valid_indices)), len(valid_indices) - 1)]
 
-                            is_long_anim = chosen_name.startswith(("evo:", "combo:"))
-                            self.next_card_choose_time = now_ui + (1.20 if is_long_anim else 1.05)
+                                ui_btn_to_press = chosen_idx
+                                chosen_name = card_options[chosen_idx]
+                                mode_tag = "ИСКЛЮЧЕНИЕ КАРТЫ" if banish_active else "ВЫБОР"
+                                if num_opts > 1 or banish_active:
+                                    print(f"[НЕЙРОСЕТЬ | {mode_tag}] {chosen_name} (слот {chosen_idx}/{num_opts - 1}, выход={card_choice_val:+.2f})")
+
+                                is_long_anim = (not banish_active) and chosen_name.startswith(("evo:", "combo:"))
+                                self.next_card_choose_time = now_ui + (1.20 if is_long_anim else 1.05)
                     else:
                         ui_btn_to_press = -1
                         self.next_card_choose_time = now_ui + 0.25
@@ -680,8 +716,8 @@ class BallXPitEnv(gym.Env):
         time.sleep(0.05)
 
         raw = self._read_raw_from_plugin()
-        _, next_card_options = self._read_cards_from_plugin()
-        obs = self._normalize_obs(raw, next_card_options)
+        _, next_menu_flags, next_card_options = self._read_cards_from_plugin()
+        obs = self._normalize_obs(raw, next_card_options, next_menu_flags)
 
         state_code = int(raw.item(0))
         cur_hp = float(raw.item(1))
@@ -927,5 +963,5 @@ class BallXPitEnv(gym.Env):
         self.last_enemy_count = abs(int(raw.item(16))) % 1000
         raw_pk_init = int(raw.item(19))
         self.last_pickup_count = abs(raw_pk_init + 1) if raw_pk_init < 0 else raw_pk_init
-        _, init_cards = self._read_cards_from_plugin()
-        return self._normalize_obs(raw, init_cards), {}
+        _, init_flags, init_cards = self._read_cards_from_plugin()
+        return self._normalize_obs(raw, init_cards, init_flags), {}
