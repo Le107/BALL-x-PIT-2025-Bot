@@ -50,8 +50,9 @@ namespace BallXPitBotPlugin
         private int _uiBtnIndex = -1;
         private int _ballPickCursor = 0;
 		private bool _movingUpToFive = false;
-		private bool _returningToBase = false;
-		private bool _isVastVoidLevel = false;
+        private bool _returningToBase = false;
+        private bool _isVastVoidLevel = false;
+        private bool _justRevived = false;
         private float _arenaHalfWidth = 4.50f;
         private float _lastCmdTimestamp = -1f;
         private float _lastCmdTime = 0f;
@@ -695,6 +696,7 @@ namespace BallXPitBotPlugin
                 {
                     reviveBtns.Sort((a, b) => b.transform.position.y.CompareTo(a.transform.position.y));
                     var btnYes = (CoolButton)reviveBtns.ToArray().GetValue(0)!;
+                    _justRevived = true;
                     SimulatePointerClick(btnYes.gameObject);
                     btnYes.OnClicked?.Invoke();
                     return;
@@ -1618,7 +1620,7 @@ namespace BallXPitBotPlugin
                 // Бинарная запись 30 float напрямую в Shared Memory (0..119 байт)
                 _stateOut[0] = stateCode;
                 _stateOut[1] = hp;
-                _stateOut[2] = maxHp;
+                _stateOut[2] = _justRevived ? -maxHp : maxHp;
                 _stateOut[3] = xp;
                 _stateOut[4] = tgtXp;
                 _stateOut[5] = px;
@@ -1649,6 +1651,11 @@ namespace BallXPitBotPlugin
                 _stateOut[29] = bestTargetY;
 
                 Marshal.Copy(_stateOut, 0, _pBuf, 30);
+
+                if (stateCode == 0 && _justRevived)
+                {
+                    _justRevived = false;
+                }
 
                 var visibleOptions = new List<string>();
                 if (LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy)
