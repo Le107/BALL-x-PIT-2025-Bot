@@ -89,6 +89,7 @@ class BallXPitEnv(gym.Env):
         self.steps_in_menu = 0
         self.max_steps_in_menu = 120
         self.survival_steps = 0
+        self.revive_grace_ticks = 0
         self.aim_tick = 0
         self.last_aim_vec = (0.0, 1.0)
         self.last_frozen_state = None
@@ -302,7 +303,7 @@ class BallXPitEnv(gym.Env):
         return "", []
 
     def _normalize_obs(self, raw: np.ndarray, card_options: list[str] = None) -> np.ndarray:
-        hp_ratio = float(np.clip(raw.item(1) / max(raw.item(2), 1.0), 0.0, 1.0))
+        hp_ratio = float(np.clip(raw.item(1) / max(abs(raw.item(2)), 1.0), 0.0, 1.0))
         xp_ratio = float(np.clip(raw.item(3) / max(raw.item(4), 1.0), 0.0, 1.0))
         
         px_norm = float(np.clip(raw.item(5) / 7.2, -1.0, 1.0))
@@ -684,7 +685,9 @@ class BallXPitEnv(gym.Env):
 
         state_code = int(raw.item(0))
         cur_hp = float(raw.item(1))
-        max_hp = max(float(raw.item(2)), 1.0)
+        raw_max_hp = float(raw.item(2))
+        just_revived = (raw_max_hp < 0.0)
+        max_hp = max(abs(raw_max_hp), 1.0)
         cur_xp = float(raw.item(3))
         py_cur = float(raw.item(6))
         has_gem = float(raw.item(7)) > 0.5
@@ -718,8 +721,12 @@ class BallXPitEnv(gym.Env):
             self.survival_steps += 1
             is_tactician_now = (raw_pk < 0)
             if self.in_menu:
-                fast_menu_bonus = 1.0 if self.steps_in_menu <= 10 else 0.0
-                reward += 5.0 + fast_menu_bonus
+                if just_revived:
+                    reward -= 8.0
+                    self.revive_grace_ticks = 12
+                else:
+                    fast_menu_bonus = 1.0 if self.steps_in_menu <= 10 else 0.0
+                    reward += 5.0 + fast_menu_bonus
                 self.in_menu = False
                 self.steps_in_menu = 0
                 self.last_damage_time = time.time()
@@ -732,8 +739,9 @@ class BallXPitEnv(gym.Env):
                 # Во время ожидания полёта шаров у Тактика учитываем ТОЛЬКО:
                 # 1) убийство врагов, 2) подбор XP, 3) изменение HP (отзыв по ПКМ управляется в фазе WAIT_TURN)
                 if enemy_count < self.last_enemy_count:
-                    killed = self.last_enemy_count - enemy_count
-                    reward += 1.0 * min(killed, 4)
+                    if self.revive_grace_ticks == 0:
+                        killed = self.last_enemy_count - enemy_count
+                        reward += 1.0 * min(killed, 4)
                 self.last_enemy_count = enemy_count
 
                 if cur_xp > self.last_xp:
@@ -743,13 +751,14 @@ class BallXPitEnv(gym.Env):
                 self.last_gem_dist = None
 
                 hp_diff = cur_hp - self.last_hp
-                if hp_diff < -0.01:
-                    loss_ratio = (-hp_diff) / max_hp
-                    reward -= float(np.clip(loss_ratio * 15.0, 0.5, 6.0))
-                elif hp_diff > 0.01:
-                    heal_ratio = hp_diff / max_hp
-                    reward += float(np.clip(heal_ratio * 11.0, 0.25, 4.5))
+                if abs(hp_diff) > 0.01:
+                    if not (self.revive_grace_ticks > 0 and hp_diff > 0):
+                        hp_ratio_delta = hp_diff / max_hp
+                        reward += float(np.clip(hp_ratio_delta * 12.0, -5.0, 5.0))
                 self.last_hp = cur_hp
+
+                if self.revive_grace_ticks > 0:
+                    self.revive_grace_ticks -= 1
             else:
                 reward += min(0.08 + (self.survival_steps * 0.0002), 0.35)
 
@@ -784,8 +793,9 @@ class BallXPitEnv(gym.Env):
                     self.last_damage_dealt_time = now
                     
                 if enemy_count < self.last_enemy_count:
-                    killed = self.last_enemy_count - enemy_count
-                    reward += 1.0 * min(killed, 4)
+                    if self.revive_grace_ticks == 0:
+                        killed = self.last_enemy_count - enemy_count
+                        reward += 1.0 * min(killed, 4)
                 self.last_enemy_count = enemy_count
 
                 # Контроль линии поля (только для реального времени, не для пошагового Тактика)
@@ -821,23 +831,27 @@ class BallXPitEnv(gym.Env):
                 else:
                     self.last_gem_dist = None
 
+                hp_ratio = cur_hp / max_hp
+                danger_mult = 1.0 + 1.5 * (1.0 - hp_ratio)
+
                 nearest_enemy_dist = math.hypot(e1_dx, e1_dy)
                 if not enemy_past_midfield and nearest_enemy_dist < 1.2:
-                    reward -= 0.35
+                    reward -= 0.35 * danger_mult
 
                 nearest_proj_dist = math.hypot(p1_dx, p1_dy)
                 if nearest_proj_dist < 1.5:
                     reward -= 0.50 * ((1.5 - nearest_proj_dist) / 1.5)
 
-                # Зеркальный контроль здоровья: штраф за урон и награда за лечение
+                # Симметричный контроль здоровья + защита от фарма награды на отхиле после воскрешения
                 hp_diff = cur_hp - self.last_hp
-                if hp_diff < -0.01:
-                    loss_ratio = (-hp_diff) / max_hp
-                    reward -= float(np.clip(loss_ratio * 15.0, 0.5, 6.0))
-                elif hp_diff > 0.01:
-                    heal_ratio = hp_diff / max_hp
-                    reward += float(np.clip(heal_ratio * 11.0, 0.25, 4.5))
+                if abs(hp_diff) > 0.01:
+                    if not (self.revive_grace_ticks > 0 and hp_diff > 0):
+                        hp_ratio_delta = hp_diff / max_hp
+                        reward += float(np.clip(hp_ratio_delta * 12.0, -5.0, 5.0))
                 self.last_hp = cur_hp
+
+                if self.revive_grace_ticks > 0:
+                    self.revive_grace_ticks -= 1
         else:
             self.last_gem_dist = None
             if not self.in_menu:
@@ -857,6 +871,7 @@ class BallXPitEnv(gym.Env):
         super().reset(seed=seed)
         self.steps_in_menu = 0
         self.survival_steps = 0
+        self.revive_grace_ticks = 0
         self.in_menu = False
         self.on_base = False
         self.last_gem_dist = None
