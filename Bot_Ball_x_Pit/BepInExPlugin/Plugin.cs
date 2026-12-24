@@ -53,6 +53,8 @@ namespace BallXPitBotPlugin
         private bool _returningToBase = false;
         private bool _isVastVoidLevel = false;
         private bool _justRevived = false;
+        private bool _banishModeActive = false;
+        private string _lastManualMenuAction = "";
         private float _arenaHalfWidth = 4.50f;
         private float _lastCmdTimestamp = -1f;
         private float _lastCmdTime = 0f;
@@ -135,6 +137,7 @@ namespace BallXPitBotPlugin
             if (_pBuf == IntPtr.Zero) return;
             ReadCommandFromMemory();
             ApplyControl();
+            DetectManualMenuClicks();
             WriteStateToMemory();
             ProcessLobbyBridge();
         }
@@ -715,6 +718,30 @@ namespace BallXPitBotPlugin
                     var lui = LevelUpUI.I;
                     bool isCogitator = IsHeroCogitator();
 
+                    // 1.0. Спецкнопки: Переброс (index == 10) и Сброс/Исключение (index == 11)
+                    if (index == 10)
+                    {
+                        var rerollBtn = FindCoolButton("RowBtns", "BtnReroll", 0);
+                        if (rerollBtn != null && rerollBtn.IsInteractable())
+                        {
+                            _banishModeActive = false;
+                            SimulatePointerClick(rerollBtn.gameObject);
+                            rerollBtn.OnClicked?.Invoke();
+                            return;
+                        }
+                    }
+                    else if (index == 11)
+                    {
+                        var banishBtn = FindCoolButton("RowBtns", "BtnBanish", 0);
+                        if (banishBtn != null && banishBtn.IsInteractable())
+                        {
+                            _banishModeActive = !_banishModeActive;
+                            SimulatePointerClick(banishBtn.gameObject);
+                            banishBtn.OnClicked?.Invoke();
+                            return;
+                        }
+                    }
+					
                     // 1.1. Окно Р/С/Р
                     if (!isCogitator && lui.PanelFuser != null && lui.PanelFuser.gameObject.activeInHierarchy)
                     {
@@ -952,7 +979,9 @@ namespace BallXPitBotPlugin
                             int cIdx = Mathf.Clamp(index, 0, cards.Count - 1);
                             _ballPickCursor++;
                             var chosenCard = cards[cIdx];
-                            _lastPickedItemName = GetCleanItemId(chosenCard.gameObject);
+                            string cardId = GetCleanItemId(chosenCard.gameObject);
+                            _lastPickedItemName = _banishModeActive ? ("banished:" + cardId) : cardId;
+                            _banishModeActive = false;
 
                             SimulatePointerClick(chosenCard.gameObject);
                             return;
@@ -1658,8 +1687,19 @@ namespace BallXPitBotPlugin
                 }
 
                 var visibleOptions = new List<string>();
+                string menuFlags = "";
                 if (LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy)
                 {
+                    var rerollBtn = FindCoolButton("RowBtns", "BtnReroll", 0);
+                    var banishBtn = FindCoolButton("RowBtns", "BtnBanish", 0);
+                    if (rerollBtn != null && rerollBtn.IsInteractable()) menuFlags += "[reroll]";
+                    if (banishBtn != null && banishBtn.IsInteractable()) menuFlags += "[banish]";
+                    if (_banishModeActive) menuFlags += "[banish_active]";
+                    if (!string.IsNullOrEmpty(_lastManualMenuAction))
+                    {
+                        menuFlags += $"[manual:{_lastManualMenuAction}]";
+                        _lastManualMenuAction = ""; // Отправляем один раз
+                    }
                     var coolBtns = UnityEngine.Object.FindObjectsOfType<CoolButton>();
                     var cardBtns = new List<CoolButton>();
                     foreach (var b in coolBtns)
@@ -1685,14 +1725,49 @@ namespace BallXPitBotPlugin
                         visibleOptions.Add(prefix + selTag + GetCleanItemId(cardBtns[i].gameObject));
                     }
                 }
+                else
+                {
+                    _banishModeActive = false;
+                }
 
-                string payload = $"picked:{_lastPickedItemName}|" + string.Join("|", visibleOptions);
+                string payload = $"picked:{_lastPickedItemName}|flags:{menuFlags}|" + string.Join("|", visibleOptions);
                 Array.Clear(_cardsByteBuf, 0, _cardsByteBuf.Length);
                 byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(payload);
                 int copyLen = Mathf.Min(utf8.Length, _cardsByteBuf.Length - 2);
                 BitConverter.GetBytes((ushort)copyLen).CopyTo(_cardsByteBuf, 0);
                 Array.Copy(utf8, 0, _cardsByteBuf, 2, copyLen);
                 Marshal.Copy(_cardsByteBuf, 0, IntPtr.Add(_pBuf, 128), _cardsByteBuf.Length);
+            }
+            catch { }
+        }
+		
+        private void DetectManualMenuClicks()
+        {
+            if (_botActive) return; // Отслеживаем только в ручном режиме (human_mode)
+            try
+            {
+                if (LevelUpUI.I != null && LevelUpUI.I.gameObject.activeInHierarchy && Input.GetMouseButtonDown(0))
+                {
+                    var ev = EventSystem.current;
+                    if (ev != null && ev.currentSelectedGameObject != null)
+                    {
+                        string selName = ev.currentSelectedGameObject.name;
+                        if (selName == "BtnReroll")
+                        {
+                            _banishModeActive = false;
+                            _lastManualMenuAction = "reroll";
+                        }
+                        else if (selName == "BtnBanish")
+                        {
+                            _banishModeActive = !_banishModeActive;
+                            if (_banishModeActive) _lastManualMenuAction = "banish";
+                        }
+                        else if (selName.StartsWith("LevelUpBtn"))
+                        {
+                            _banishModeActive = false;
+                        }
+                    }
+                }
             }
             catch { }
         }
