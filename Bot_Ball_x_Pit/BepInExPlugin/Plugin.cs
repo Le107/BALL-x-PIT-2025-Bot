@@ -547,6 +547,17 @@ namespace BallXPitBotPlugin
                     Player.I.InputYOverride = 0f;
                     _wasOverriding = false;
                 }
+
+                // В бою Радикал играет сам, но на экране победы/конца игры нажимаем кнопки меню
+                if (GameMgr.I != null && !_returningToBase && Time.unscaledTime >= _nextAutoUiTime)
+                {
+                    var st = GameMgr.I.CurState;
+                    if (st == GameState.kGameOver || st == GameState.kRevive || st == GameState.kFoundBlueprint)
+                    {
+                        _nextAutoUiTime = Time.unscaledTime + 0.45f;
+                        ClickCoolButtonInMemory(-1);
+                    }
+                }
                 return;
             }
 			
